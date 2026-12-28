@@ -91,6 +91,7 @@ export interface ProviderItem {
     category: string;
     color?: string;
     website?: string;
+    signupUrl?: string;
     capabilities: string[];
     authModes: string[];
     authFields: Array<{

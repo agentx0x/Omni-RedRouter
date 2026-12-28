@@ -41,6 +41,7 @@ import { TranslatorWorkbench } from './components/TranslatorWorkbench';
 import { SettingsView } from './components/SettingsView';
 import { ProviderCard } from './components/ProviderCard';
 import { ConnectedAccountCard } from './components/ConnectedAccountCard';
+import { EndpointsView, type ApiKeyItem, type EndpointItem } from './components/EndpointsView';
 import { ThemeToggle, useTheme } from './components/ThemeToggle';
 
 type NavTab = 'overview' | 'providers' | 'combos' | 'endpoints' | 'budgets' | 'translator' | 'playground' | 'settings';
@@ -119,12 +120,12 @@ export default function App() {
 
   const endpointsQ = useQuery({
     queryKey: ['endpoints'],
-    queryFn: () => apiFetch<{ endpoints: Array<{ id: string; slug: string; name: string; defaultModel: string; middleware: { rtk: boolean; caveman: string; ponytail: string } }> }>('/api/admin/endpoints'),
+    queryFn: () => apiFetch<{ endpoints: EndpointItem[] }>('/api/admin/endpoints'),
   });
 
   const keysQ = useQuery({
     queryKey: ['keys'],
-    queryFn: () => apiFetch<{ keys: Array<{ id: string; label: string; keyPrefix: string; endpointId: string | null }> }>('/api/admin/keys'),
+    queryFn: () => apiFetch<{ keys: ApiKeyItem[] }>('/api/admin/keys'),
   });
 
   const ov = overviewQ.data;
@@ -493,6 +494,7 @@ export default function App() {
             <EndpointsView
               endpoints={endpointsQ.data?.endpoints ?? []}
               keys={keysQ.data?.keys ?? []}
+              combos={combosQ.data?.combos ?? []}
               onRefresh={() => {
                 void qc.invalidateQueries({ queryKey: ['endpoints'] });
                 void qc.invalidateQueries({ queryKey: ['keys'] });
@@ -644,7 +646,7 @@ function ProvidersView({
   const [addingProvider, setAddingProvider] = useState<ProviderItem | null>(null);
   const [yamlModal, setYamlModal] = useState(false);
   const [yamlText, setYamlText] = useState(
-    `id: my-custom-ai\nname: My Custom AI\nextends: openai-compatible\nbaseUrl: https://api.example.com/v1\ntier: cheap\nmodels:\n  - id: my-model-1\n    contextWindow: 128000`
+    `id: my-custom-ai\nname: My Custom AI\nextends: openai-compatible\nbaseUrl: https://api.example.com/v1\nwebsite: https://example.com\ntier: cheap\nmodels:\n  - id: my-model-1\n    contextWindow: 128000`
   );
   const [label, setLabel] = useState('');
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -1398,135 +1400,6 @@ function CombosView({
             </div>
           )}
         </div>
-      </div>
-    </div>
-  );
-}
-
-function EndpointsView({
-  endpoints,
-  keys,
-  onRefresh,
-}: {
-  endpoints: Array<{ id: string; slug: string; name: string; defaultModel: string; middleware: { rtk: boolean; caveman: string; ponytail: string } }>;
-  keys: Array<{ id: string; label: string; keyPrefix: string; endpointId: string | null }>;
-  onRefresh: () => void;
-}) {
-  const [slug, setSlug] = useState('coding');
-  const [defaultModel, setDefaultModel] = useState('combo/coding-max');
-  const [keyLabel, setKeyLabel] = useState('My Coding Tool');
-  const [newRawKey, setNewRawKey] = useState<string | null>(null);
-  const [snippets, setSnippets] = useState<Record<string, unknown> | null>(null);
-
-  return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Create Custom Endpoint</h3>
-        <div className="grid grid-cols-2 gap-2">
-          <input
-            value={slug}
-            onChange={(e) => setSlug(e.target.value)}
-            placeholder="slug (e.g. coding)"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs outline-none"
-          />
-          <input
-            value={defaultModel}
-            onChange={(e) => setDefaultModel(e.target.value)}
-            placeholder="default model/combo"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs outline-none"
-          />
-        </div>
-        <button
-          onClick={async () => {
-            await apiFetch('/api/admin/endpoints', {
-              method: 'POST',
-              body: JSON.stringify({ slug, name: `Endpoint ${slug}`, defaultModel }),
-            });
-            toast.success(`Endpoint /e/${slug}/v1 ready`);
-            onRefresh();
-          }}
-          className="omni-press rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500"
-        >
-          Save Endpoint
-        </button>
-
-        <div className="space-y-2 pt-2">
-          {endpoints.map((ep) => (
-            <div key={ep.id} className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs">
-              <div>
-                <div className="font-mono font-semibold text-zinc-100">/e/{ep.slug}/v1</div>
-                <div className="text-[11px] text-zinc-500">
-                  default: {ep.defaultModel || 'none'} · RTK: {ep.middleware.rtk ? 'ON' : 'OFF'}
-                </div>
-              </div>
-              <button
-                onClick={async () => {
-                  const s = await apiFetch<Record<string, unknown>>(`/api/admin/endpoints/${ep.slug}/snippets`);
-                  setSnippets(s);
-                }}
-                className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
-              >
-                Snippets
-              </button>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">API Keys & Tool Setup Snippets</h3>
-        <div className="flex gap-2">
-          <input
-            value={keyLabel}
-            onChange={(e) => setKeyLabel(e.target.value)}
-            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs outline-none"
-          />
-          <button
-            onClick={async () => {
-              const res = await apiFetch<{ rawKey: string }>('/api/admin/keys', {
-                method: 'POST',
-                body: JSON.stringify({ label: keyLabel }),
-              });
-              setNewRawKey(res.rawKey);
-              toast.success('API key generated (copy now — shown once)');
-              onRefresh();
-            }}
-            className="omni-press rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white hover:bg-red-500"
-          >
-            Generate Key
-          </button>
-        </div>
-
-        {newRawKey && (
-          <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 font-mono text-xs text-emerald-200">
-            New Key (shown once): <span className="select-all font-bold">{newRawKey}</span>
-          </div>
-        )}
-
-        <div className="space-y-1.5">
-          {keys.map((k) => (
-            <div key={k.id} className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs">
-              <span>
-                {k.label} <code className="ml-2 font-mono text-zinc-500">{k.keyPrefix}•••</code>
-              </span>
-              <button
-                onClick={async () => {
-                  await apiFetch(`/api/admin/keys/${k.id}`, { method: 'DELETE' });
-                  onRefresh();
-                }}
-                className="text-zinc-500 hover:text-red-400"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
-        </div>
-
-        {snippets && (
-          <pre className="max-h-72 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-[11px] text-zinc-300">
-            {JSON.stringify(snippets, null, 2)}
-          </pre>
-        )}
       </div>
     </div>
   );

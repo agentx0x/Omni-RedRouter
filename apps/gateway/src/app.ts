@@ -72,6 +72,9 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
 
   const handleOpenAIChat = async (c: import('hono').Context, slug: string) => {
     const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    if (ep.surfaces && ep.surfaces.openai === false) {
+      return c.json({ error: { message: `OpenAI Chat surface is disabled on endpoint "${ep.slug}"`, type: 'surface_disabled' } }, 403);
+    }
     const auth = authenticateProxy(c.req.header('authorization'), c.req.header('x-api-key'), ep.id);
     if (!auth.ok) return c.json({ error: { message: auth.error, type: 'auth_error' } }, 401);
 
@@ -213,6 +216,9 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
 
   const handleAnthropicMessages = async (c: import('hono').Context, slug: string) => {
     const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    if (ep.surfaces && ep.surfaces.anthropic === false) {
+      return c.json({ type: 'error', error: { type: 'permission_error', message: `Anthropic Messages surface is disabled on endpoint "${ep.slug}"` } }, 403);
+    }
     const auth = authenticateProxy(c.req.header('authorization'), c.req.header('x-api-key'), ep.id);
     if (!auth.ok) return c.json({ type: 'error', error: { type: 'authentication_error', message: auth.error } }, 401);
 
@@ -377,6 +383,9 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   // --- OpenAI Responses Surface (/v1/responses & /e/:slug/v1/responses) ---
   const handleResponses = async (c: import('hono').Context, slug: string) => {
     const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    if (ep.surfaces && ep.surfaces.responses === false && ep.slug !== 'default') {
+      return c.json({ error: { message: `OpenAI Responses surface is disabled on endpoint "${ep.slug}"`, type: 'surface_disabled' } }, 403);
+    }
     const auth = authenticateProxy(c.req.header('authorization'), c.req.header('x-api-key'), ep.id);
     if (!auth.ok) return c.json({ error: { message: auth.error, type: 'auth_error' } }, 401);
     const body = (await c.req.json()) as Record<string, unknown>;
@@ -909,12 +918,16 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     const key = '<YOUR_OMNI_API_KEY>';
     return c.json({
       baseUrl: `${base}/v1`,
+      openaiBaseUrl: `${base}/v1`,
+      anthropicBaseUrl: base,
+      surfaces: ep?.surfaces ?? { openai: true, anthropic: true, responses: false, gemini: false },
       snippets: {
         claudeCode: `export ANTHROPIC_BASE_URL="${base}"\nexport ANTHROPIC_AUTH_TOKEN="${key}"\nexport ANTHROPIC_MODEL="${model}"\nclaude`,
         codex: `export OPENAI_BASE_URL="${base}/v1"\nexport OPENAI_API_KEY="${key}"\ncodex --model ${model}`,
         cursor: `Base URL: ${base}/v1\nAPI Key: ${key}\nModel: ${model}`,
         workbuddy: generateWorkBuddyClientConfig({ baseUrl: base, apiKey: key, model }),
         curl: `curl ${base}/v1/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${model}","messages":[{"role":"user","content":"Hello"}],"stream":true}'`,
+        anthropicCurl: `curl ${base}/v1/messages \\\n  -H "x-api-key: ${key}" \\\n  -H "anthropic-version: 2023-06-01" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${model}","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}],"stream":true}'`,
       },
     });
   });

@@ -1,6 +1,6 @@
 import { useRef, useState, type MouseEvent } from 'react';
 import { motion } from 'motion/react';
-import { KeyRound, Layers, Plus, ShieldCheck, Sparkles } from 'lucide-react';
+import { ExternalLink, Globe, KeyRound, Layers, Plus, ShieldCheck, Sparkles } from 'lucide-react';
 import type { ProviderItem } from '../lib/api';
 import { ProviderEmblem } from './ProviderEmblem';
 
@@ -84,6 +84,47 @@ function getCleanDescription(provider: ProviderItem): string | null {
   return desc;
 }
 
+function resolveProviderWebsite(provider: ProviderItem): { url: string; host: string } | null {
+  const explicit = provider.manifest.website?.trim() || provider.manifest.signupUrl?.trim();
+  if (explicit) {
+    try {
+      const parsed = new URL(explicit);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return { url: parsed.toString(), host: parsed.hostname.replace(/^www\./, '') };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // Fallback: derive clean website root from baseUrl authField default (skip local/placeholder hosts)
+  const baseUrlField = provider.manifest.authFields.find((f) => f.name === 'baseUrl');
+  const rawBase = typeof baseUrlField?.default === 'string' ? baseUrlField.default.trim() : '';
+  if (!rawBase || rawBase.includes('YOUR_') || rawBase.includes('ACCOUNT_ID') || rawBase.includes('PROJECT')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawBase);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local')
+    ) {
+      return null;
+    }
+    const cleanHost = host.replace(
+      /^(api2|api|llm|router|gateway|server|inference-api|integrate\.api|dashscope-intl|dashscope)\./,
+      ''
+    );
+    return { url: `https://${cleanHost}`, host: cleanHost.replace(/^www\./, '') };
+  } catch {
+    return null;
+  }
+}
+
 export function ProviderCard({
   provider,
   index,
@@ -101,6 +142,7 @@ export function ProviderCard({
   const accent = resolveVibrantColor(provider, index);
   const authLabel = getAuthLabel(provider);
   const cleanDescription = getCleanDescription(provider);
+  const website = resolveProviderWebsite(provider);
   const modelCount = provider.staticModels.length;
   const isConnected = provider.accountsCount > 0;
 
@@ -203,6 +245,20 @@ export function ProviderCard({
               <ShieldCheck className="h-2.5 w-2.5" />
               {provider.source}
             </span>
+          )}
+          {website && (
+            <a
+              href={website.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              title={`Open ${website.url}`}
+              className="group/link inline-flex max-w-[180px] items-center gap-1 rounded-md border border-zinc-800/90 bg-zinc-900/80 px-2 py-0.5 font-mono text-[10px] text-zinc-300 transition-all duration-200 hover:border-red-500/50 hover:bg-red-500/10 hover:text-zinc-50"
+            >
+              <Globe className="h-2.5 w-2.5 shrink-0 text-zinc-500 transition-colors group-hover/link:text-red-400" />
+              <span className="truncate">{website.host}</span>
+              <ExternalLink className="h-2.5 w-2.5 shrink-0 text-zinc-500 transition-transform duration-200 group-hover/link:-translate-y-0.5 group-hover/link:translate-x-0.5 group-hover/link:text-red-300" />
+            </a>
           )}
         </div>
 

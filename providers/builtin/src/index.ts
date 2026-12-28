@@ -370,13 +370,13 @@ const YAML_PRESETS: string[] = [
   `id: hyperbolic\nname: Hyperbolic\nbaseUrl: https://api.hyperbolic.xyz/v1\ntier: cheap\ncategory: apikey\ncolor: "#8B5CF6"\nwebsite: https://app.hyperbolic.xyz`,
   `id: alicode-intl\nname: Alibaba Coding (Qwen)\naliases: [qwen, dashscope]\nbaseUrl: https://dashscope-intl.aliyuncs.com/compatible-mode/v1\ntier: cheap\ncategory: apikey\ncolor: "#FF6A00"\nwebsite: https://modelstudio.console.alibabacloud.com`,
   `id: tencent\nname: Tencent Hunyuan\nbaseUrl: https://api.hunyuan.cloud.tencent.com/v1\ntier: cheap\ncategory: apikey\ncolor: "#0052D9"\nwebsite: https://cloud.tencent.com`,
-  `id: volcengine-ark\nname: Volcengine Ark (ByteDance)\naliases: [ark, doubao]\nbaseUrl: https://ark.cn-beijing.volces.com/api/v3\ntier: cheap\ncategory: apikey\ncolor: "#3B82F6"`,
-  `id: cloudflare-ai\nname: Cloudflare Workers AI\nbaseUrl: https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1\ntier: free\ncategory: freeTier\ncolor: "#F38020"`,
-  `id: vercel-ai-gateway\nname: Vercel AI Gateway\nbaseUrl: https://ai-gateway.vercel.sh/v1\ntier: cloud\ncategory: apikey\ncolor: "#E4E4E7"`,
-  `id: venice\nname: Venice AI\nbaseUrl: https://api.venice.ai/api/v1\ntier: cloud\ncategory: apikey\ncolor: "#EF4444"`,
-  `id: sambanova\nname: SambaNova\nbaseUrl: https://api.sambanova.ai/v1\ntier: free\ncategory: apikey\ncolor: "#F97316"`,
-  `id: huggingface\nname: HuggingFace Inference\naliases: [hf]\nbaseUrl: https://router.huggingface.co/v1\ntier: free\ncategory: apikey\ncolor: "#FFD21E"`,
-  `id: vertex\nname: Google Vertex AI\nbaseUrl: https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT/locations/us-central1/endpoints/openapi\ntier: free\ncategory: freeTier\ncolor: "#4285F4"`,
+  `id: volcengine-ark\nname: Volcengine Ark (ByteDance)\naliases: [ark, doubao]\nbaseUrl: https://ark.cn-beijing.volces.com/api/v3\ntier: cheap\ncategory: apikey\ncolor: "#3B82F6"\nwebsite: https://console.volcengine.com/ark`,
+  `id: cloudflare-ai\nname: Cloudflare Workers AI\nbaseUrl: https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1\ntier: free\ncategory: freeTier\ncolor: "#F38020"\nwebsite: https://developers.cloudflare.com/workers-ai`,
+  `id: vercel-ai-gateway\nname: Vercel AI Gateway\nbaseUrl: https://ai-gateway.vercel.sh/v1\ntier: cloud\ncategory: apikey\ncolor: "#E4E4E7"\nwebsite: https://vercel.com/ai-gateway`,
+  `id: venice\nname: Venice AI\nbaseUrl: https://api.venice.ai/api/v1\ntier: cloud\ncategory: apikey\ncolor: "#EF4444"\nwebsite: https://venice.ai`,
+  `id: sambanova\nname: SambaNova\nbaseUrl: https://api.sambanova.ai/v1\ntier: free\ncategory: apikey\ncolor: "#F97316"\nwebsite: https://cloud.sambanova.ai`,
+  `id: huggingface\nname: HuggingFace Inference\naliases: [hf]\nbaseUrl: https://router.huggingface.co/v1\ntier: free\ncategory: apikey\ncolor: "#FFD21E"\nwebsite: https://huggingface.co`,
+  `id: vertex\nname: Google Vertex AI\nbaseUrl: https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT/locations/us-central1/endpoints/openapi\ntier: free\ncategory: freeTier\ncolor: "#4285F4"\nwebsite: https://console.cloud.google.com/vertex-ai`,
 ];
 
 export function getBuiltinProviders(): ProviderModule[] {

@@ -33,10 +33,17 @@ Build multi-tier backup playlists (`WorkBuddy → Inferway → GLM`) with animat
 </p>
 
 ### Modular Provider & Plugin Store (`100+ Built-in`)
-Includes **WorkBuddy / CodeBuddy** (Intl + CN) and **Inferway AI** (dual OpenAI + Anthropic passthrough) out of the box, plus hot-loaded custom YAML/TS plugins.
+Includes **WorkBuddy / CodeBuddy** (Intl + CN) and **Inferway AI** (dual OpenAI + Anthropic passthrough) out of the box, plus procedural animated emblems, direct provider website links, tier filters, live inline gradient account health testing (`Test All`), and hot-loaded custom YAML/TS plugins.
 
 <p align="center">
   <img src="./docs/screenshots/providers-store.png" alt="Omni-RedRouter Providers and Plugins Store" width="100%" />
+</p>
+
+### Custom Endpoints, API Surfaces & Virtual Keys (`Endpoints & Keys`)
+Create dedicated **OpenAI**, **Anthropic**, or **Dual** endpoints with per-endpoint token savers, scoped virtual API keys, and copy-ready setup snippets for Claude Code, Cursor, Codex, WorkBuddy, and cURL.
+
+<p align="center">
+  <img src="./docs/screenshots/endpoints-keys.png" alt="Omni-RedRouter Endpoints and Keys Studio" width="100%" />
 </p>
 
 ### Crisp Light Mode & System Theme Support
