@@ -82,7 +82,16 @@ export interface BudgetWindowSpec {
 
 export interface BudgetRecord {
   id: string;
-  scopeKind: 'account' | 'provider' | 'model' | 'apikey' | 'endpoint' | 'combo' | 'global';
+  scopeKind:
+    | 'account'
+    | 'account_model'
+    | 'provider_each'
+    | 'provider'
+    | 'model'
+    | 'apikey'
+    | 'endpoint'
+    | 'combo'
+    | 'global';
   scopeId: string;
   mode: 'hard' | 'soft';
   drainAt: number;
@@ -90,6 +99,18 @@ export interface BudgetRecord {
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface UsageHydrationRow {
+  ts: number;
+  connectionId: string;
+  providerId: string;
+  model: string;
+  apiKeyId: string;
+  endpointId: string;
+  requests: number;
+  tokens: number;
+  costUsd: number;
 }
 
 export interface RequestLogRecord {
@@ -493,6 +514,35 @@ export class OmniRepositories {
     return rows.map((r) => this.mapBudget(r));
   }
 
+  getBudget(id: string): BudgetRecord | null {
+    const row = this.db.sqlite.prepare('SELECT * FROM budgets WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapBudget(row) : null;
+  }
+
+  patchBudget(
+    id: string,
+    patch: Partial<{
+      scopeKind: BudgetRecord['scopeKind'];
+      scopeId: string;
+      mode: 'hard' | 'soft';
+      drainAt: number;
+      windows: BudgetWindowSpec[];
+      enabled: boolean;
+    }>
+  ): BudgetRecord | null {
+    const existing = this.getBudget(id);
+    if (!existing) return null;
+    return this.upsertBudget({
+      id: existing.id,
+      scopeKind: patch.scopeKind ?? existing.scopeKind,
+      scopeId: patch.scopeId ?? existing.scopeId,
+      mode: patch.mode ?? existing.mode,
+      drainAt: patch.drainAt ?? existing.drainAt,
+      windows: patch.windows ?? existing.windows,
+      enabled: patch.enabled ?? existing.enabled,
+    });
+  }
+
   upsertBudget(input: {
     id?: string;
     scopeKind: BudgetRecord['scopeKind'];
@@ -776,6 +826,79 @@ export class OmniRepositories {
     const cutoff = Date.now() - maxAgeMs;
     const res = this.db.sqlite.prepare('DELETE FROM request_logs WHERE ts < ?').run(cutoff);
     return Number(res.changes);
+  }
+
+  /**
+   * Returns timestamped usage rows since `sinceMs` for startup hydration of BudgetEngine.
+   * Uses exact-millisecond `request_logs` where available, supplemented by older `usage_buckets`
+   * if older logs were pruned.
+   */
+  listUsageForHydration(sinceMs: number): UsageHydrationRow[] {
+    const logRows = this.db.sqlite
+      .prepare(
+        `SELECT ts, served_connection_id, served_provider, served_model, requested_model,
+                api_key_id, endpoint_id, input_tokens, output_tokens, cost_usd, status
+         FROM request_logs
+         WHERE ts >= ? AND (input_tokens > 0 OR output_tokens > 0 OR status != 'error')
+         ORDER BY ts ASC`
+      )
+      .all(sinceMs) as Record<string, unknown>[];
+
+    const out: UsageHydrationRow[] = [];
+    let earliestLogMinute = Number.POSITIVE_INFINITY;
+
+    for (const r of logRows) {
+      const ts = Number(r.ts);
+      const minTs = Math.floor(ts / 60000) * 60000;
+      if (minTs < earliestLogMinute) earliestLogMinute = minTs;
+      out.push({
+        ts,
+        connectionId: r.served_connection_id ? String(r.served_connection_id) : '',
+        providerId: r.served_provider ? String(r.served_provider) : '',
+        model: r.served_model ? String(r.served_model) : String(r.requested_model ?? ''),
+        apiKeyId: r.api_key_id ? String(r.api_key_id) : '',
+        endpointId: r.endpoint_id ? String(r.endpoint_id) : '',
+        requests: 1,
+        tokens: Number(r.input_tokens ?? 0) + Number(r.output_tokens ?? 0),
+        costUsd: Number(r.cost_usd ?? 0),
+      });
+    }
+
+    const bucketRows = (
+      Number.isFinite(earliestLogMinute)
+        ? this.db.sqlite
+            .prepare(
+              `SELECT minute_ts, connection_id, provider_id, model, api_key_id, endpoint_id,
+                      requests, input_tokens, output_tokens, cost_usd
+               FROM usage_buckets
+               WHERE minute_ts >= ? AND minute_ts < ?
+               ORDER BY minute_ts ASC`
+            )
+            .all(sinceMs, earliestLogMinute)
+        : this.db.sqlite
+            .prepare(
+              `SELECT minute_ts, connection_id, provider_id, model, api_key_id, endpoint_id,
+                      requests, input_tokens, output_tokens, cost_usd
+               FROM usage_buckets
+               WHERE minute_ts >= ?
+               ORDER BY minute_ts ASC`
+            )
+            .all(sinceMs)
+    ) as Record<string, unknown>[];
+
+    const bucketEntries: UsageHydrationRow[] = bucketRows.map((r) => ({
+      ts: Number(r.minute_ts),
+      connectionId: String(r.connection_id ?? ''),
+      providerId: String(r.provider_id ?? ''),
+      model: String(r.model ?? ''),
+      apiKeyId: String(r.api_key_id ?? ''),
+      endpointId: String(r.endpoint_id ?? ''),
+      requests: Number(r.requests ?? 0),
+      tokens: Number(r.input_tokens ?? 0) + Number(r.output_tokens ?? 0),
+      costUsd: Number(r.cost_usd ?? 0),
+    }));
+
+    return [...bucketEntries, ...out];
   }
 
   // --- Settings ---

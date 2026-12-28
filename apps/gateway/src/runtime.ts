@@ -10,7 +10,7 @@ import {
   type BudgetPolicy,
   type NotifierChannel,
 } from '@omni/core';
-import { OmniDatabase, OmniRepositories, loadOrCreateMasterKey } from '@omni/db';
+import { OmniDatabase, OmniRepositories, loadOrCreateMasterKey, type BudgetRecord } from '@omni/db';
 import { registerBuiltinProviders } from '@omni/providers-builtin';
 
 export interface RuntimeOptions {
@@ -60,6 +60,7 @@ export class OmniRuntime {
     registerBuiltinProviders(this.registry);
     this.ensureDefaults();
     this.syncBudgetsFromDb();
+    this.hydrateBudgetUsageFromDb();
     this.syncAlertsFromDb();
 
     if (opts.watchPlugins !== false) {
@@ -81,20 +82,91 @@ export class OmniRuntime {
     }
   }
 
+  expandBudgetScopeKeys(b: BudgetRecord): string[] {
+    if (b.scopeKind === 'provider_each') {
+      const sep = b.scopeId.indexOf('::');
+      const providerId = sep >= 0 ? b.scopeId.slice(0, sep) : b.scopeId;
+      const modelId = sep >= 0 ? b.scopeId.slice(sep + 2) : '';
+      const conns = this.repos.listConnections(providerId);
+      return conns.map((c) => (modelId ? `account_model:${c.id}::${modelId}` : `account:${c.id}`));
+    }
+    return [`${b.scopeKind}:${b.scopeId}`];
+  }
+
+  getBudgetResetFloors(): Record<string, number> {
+    return this.repos.getSetting<Record<string, number>>('budget_reset_floors') ?? {};
+  }
+
+  resetBudgetScope(budgetId: string, now = Date.now()): boolean {
+    const b = this.repos.getBudget(budgetId);
+    if (!b) return false;
+    const floors = { ...this.getBudgetResetFloors() };
+    const expanded = this.expandBudgetScopeKeys(b);
+    for (const sk of expanded) {
+      floors[sk] = now;
+    }
+    floors[`${b.scopeKind}:${b.scopeId}`] = now;
+    this.repos.setSetting('budget_reset_floors', floors);
+    this.budget.setResetFloors(floors);
+    return true;
+  }
+
+  isGlobalFrozen(): boolean {
+    return this.repos.getSetting<boolean>('global_freeze') === true;
+  }
+
+  setGlobalFrozen(frozen: boolean): void {
+    this.repos.setSetting('global_freeze', frozen);
+  }
+
+  hydrateBudgetUsageFromDb(): void {
+    const sinceMs = Date.now() - 32 * 86400_000;
+    const rows = this.repos.listUsageForHydration(sinceMs);
+    this.budget.clearHistory();
+    const seedItems: Array<{ scopeKey: string; entry: { ts: number; tokens: number; requests: number; usd: number } }> = [];
+    for (const r of rows) {
+      const entry = { ts: r.ts, tokens: r.tokens, requests: r.requests, usd: r.costUsd };
+      if (r.connectionId) {
+        seedItems.push({ scopeKey: `account:${r.connectionId}`, entry });
+        if (r.model) {
+          seedItems.push({ scopeKey: `account_model:${r.connectionId}::${r.model}`, entry });
+        }
+      }
+      if (r.providerId) {
+        seedItems.push({ scopeKey: `provider:${r.providerId}`, entry });
+        if (r.model) {
+          seedItems.push({ scopeKey: `model:${r.providerId}/${r.model}`, entry });
+        }
+      }
+      if (r.apiKeyId) {
+        seedItems.push({ scopeKey: `apikey:${r.apiKeyId}`, entry });
+      }
+      if (r.endpointId) {
+        seedItems.push({ scopeKey: `endpoint:${r.endpointId}`, entry });
+      }
+      seedItems.push({ scopeKey: 'global:*', entry });
+    }
+    this.budget.seedUsage(seedItems);
+    this.budget.setResetFloors(this.getBudgetResetFloors());
+  }
+
   syncBudgetsFromDb(): void {
     const policies: BudgetPolicy[] = [];
-    // Explicit user budgets from DB
+    // Explicit user budgets from DB (expanding `provider_each` templates across every connection of that provider)
     for (const b of this.repos.listBudgets()) {
       if (!b.enabled) continue;
-      policies.push({
-        id: b.id,
-        scopeKey: `${b.scopeKind}:${b.scopeId}`,
-        mode: b.mode,
-        drainAt: b.drainAt,
-        windows: b.windows,
-      });
+      const scopeKeys = this.expandBudgetScopeKeys(b);
+      for (const scopeKey of scopeKeys) {
+        policies.push({
+          id: b.scopeKind === 'provider_each' ? `${b.id}:${scopeKey}` : b.id,
+          scopeKey,
+          mode: b.mode,
+          drainAt: b.drainAt,
+          windows: b.windows,
+        });
+      }
     }
-    // Provider default budgets for connections that don't have an explicit override
+    // Provider default budgets for connections that don't have an explicit whole-account override
     const explicitAccountIds = new Set(
       policies.filter((p) => p.scopeKey.startsWith('account:')).map((p) => p.scopeKey.slice(8))
     );
@@ -112,6 +184,7 @@ export class OmniRuntime {
       }
     }
     this.budget.setPolicies(policies);
+    this.budget.setResetFloors(this.getBudgetResetFloors());
   }
 
   syncAlertsFromDb(): void {
