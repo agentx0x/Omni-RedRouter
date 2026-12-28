@@ -1,23 +1,27 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  ArrowUpCircle,
   Check,
   CheckCircle2,
   Copy,
-  Download,
+  ExternalLink,
   Eye,
   EyeOff,
-  FileDown,
+  Loader2,
   Pause,
   Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   UserPlus,
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiFetch } from '../lib/api';
+import { apiFetch, type UpdateStatusResponse } from '../lib/api';
+import { PortabilityPanel } from './PortabilityPanel';
+import { UpdateChangelogView, UpdateProgressView } from './UpdateBeacon';
 
 type UserRole = 'admin' | 'operator' | 'viewer';
 type HookType = 'discord' | 'telegram' | 'webhook';
@@ -38,6 +42,7 @@ interface AlertChannel {
 interface HealthData {
   status: string;
   version: string;
+  startedAt?: number;
   uptimeSec: number;
   memoryRssMb: number;
   heapUsedMb: number;
@@ -64,6 +69,15 @@ const HOOK_META: Record<HookType, { label: string; placeholder: string }> = {
   webhook: { label: 'HTTP webhook', placeholder: 'https://hooks.example.com/omni-alerts' },
 };
 
+const ACTIVE_UPDATE_PHASES = new Set([
+  'backing_up',
+  'fetching',
+  'pulling',
+  'installing',
+  'building',
+  'restarting',
+]);
+
 function formatUptime(sec?: number): string {
   if (sec == null) return '—';
   const d = Math.floor(sec / 86400);
@@ -74,10 +88,13 @@ function formatUptime(sec?: number): string {
   return `${m}m ${sec % 60}s`;
 }
 
-function formatBytes(str: string): string {
-  const bytes = new Blob([str]).size;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
+function formatRelativeTime(ts?: number | null): string {
+  if (!ts) return 'Never';
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return 'Just now';
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  return `${Math.floor(sec / 86400)}d ago`;
 }
 
 export function SettingsView() {
@@ -99,10 +116,10 @@ export function SettingsView() {
   const [metricsOpen, setMetricsOpen] = useState(false);
   const [metricsLoading, setMetricsLoading] = useState(false);
 
-  const [backupOut, setBackupOut] = useState('');
-  const [backupAt, setBackupAt] = useState<number | null>(null);
-  const [exportingBackup, setExportingBackup] = useState(false);
-  const [showBackupRaw, setShowBackupRaw] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [showUpdateLogs, setShowUpdateLogs] = useState(false);
+  const [autoStash, setAutoStash] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -130,10 +147,23 @@ export function SettingsView() {
     queryFn: () => apiFetch<{ channels: AlertChannel[] }>('/api/admin/alerts'),
   });
 
+  const updateQ = useQuery({
+    queryKey: ['update-status'],
+    queryFn: () => apiFetch<UpdateStatusResponse>('/api/admin/update/status'),
+    refetchInterval: (q) => {
+      const phase = q.state.data?.job.phase;
+      return phase && ACTIVE_UPDATE_PHASES.has(phase) ? 1200 : 30_000;
+    },
+  });
+
   const users = usersQ.data?.users ?? [];
   const channels = alertsQ.data?.channels ?? [];
   const cache = cacheQ.data;
   const health = healthQ.data;
+  const updateStatus = updateQ.data;
+  const updateCheck = updateStatus?.check ?? null;
+  const updateJob = updateStatus?.job;
+  const isUpdating = Boolean(updateJob && ACTIVE_UPDATE_PHASES.has(updateJob.phase));
 
   const cacheHitRate = useMemo(() => {
     const total = (cache?.hits ?? 0) + (cache?.misses ?? 0);
@@ -171,6 +201,54 @@ export function SettingsView() {
       window.setTimeout(() => setCopiedId((c) => (c === id ? null : c)), 1800);
     } catch {
       toast.error('Clipboard permission denied');
+    }
+  };
+
+  const handleManualUpdateCheck = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await apiFetch<UpdateStatusResponse>('/api/admin/update/check', { method: 'POST' });
+      void qc.setQueryData(['update-status'], res);
+      if (res.check?.error) {
+        toast.error(res.check.error);
+      } else if (res.check?.updateAvailable) {
+        toast.success(`Update available: ${res.check.latestRef ?? 'new commits'}`);
+      } else {
+        toast.success(`You are on the latest version (v${res.currentVersion})`);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to check for updates');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleToggleAutoCheck = async (enabled: boolean) => {
+    try {
+      await apiFetch('/api/admin/update/settings', {
+        method: 'POST',
+        body: JSON.stringify({ autoCheckEnabled: enabled }),
+      });
+      void qc.invalidateQueries({ queryKey: ['update-status'] });
+      toast.success(enabled ? 'Automatic GitHub update checks enabled' : 'Automatic update checks paused');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to update setting');
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setApplyingUpdate(true);
+    try {
+      await apiFetch('/api/admin/update/apply', {
+        method: 'POST',
+        body: JSON.stringify({ autoStash }),
+      });
+      toast.info('Update started. Backing up database and pulling latest code...');
+      void qc.invalidateQueries({ queryKey: ['update-status'] });
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not start update');
+    } finally {
+      setApplyingUpdate(false);
     }
   };
 
@@ -288,38 +366,12 @@ export function SettingsView() {
     }
   };
 
-  const handleExportBackup = async () => {
-    setExportingBackup(true);
-    try {
-      const res = await apiFetch<{ encryptedBundle: string; exportedAt: number }>('/api/admin/backup/export');
-      setBackupOut(res.encryptedBundle);
-      setBackupAt(res.exportedAt || Date.now());
-      toast.success('Encrypted backup generated');
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed to export backup');
-    } finally {
-      setExportingBackup(false);
-    }
-  };
-
-  const handleDownloadBackup = () => {
-    if (!backupOut) return;
-    const blob = new Blob([backupOut], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `omni-redrouter-backup-${new Date(backupAt ?? Date.now()).toISOString().slice(0, 10)}.enc`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.success('Downloaded backup file');
-  };
-
   return (
     <div className="space-y-4">
       {/* Compact Runtime Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/60 px-4 py-3 text-xs">
         <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
-          <span className="font-medium text-zinc-100">Gateway v{health?.version ?? '0.1.0'}</span>
+          <span className="font-medium text-zinc-100">Gateway v{health?.version ?? updateStatus?.currentVersion ?? '0.1.0'}</span>
           <span className="text-zinc-400">
             RAM <strong className="font-mono font-medium text-zinc-200 tabular-nums">{health?.memoryRssMb ?? '—'} MB</strong>
           </span>
@@ -335,6 +387,7 @@ export function SettingsView() {
           onClick={() => {
             void qc.invalidateQueries({ queryKey: ['health'] });
             void qc.invalidateQueries({ queryKey: ['cache'] });
+            void qc.invalidateQueries({ queryKey: ['update-status'] });
           }}
           className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
         >
@@ -344,8 +397,159 @@ export function SettingsView() {
 
       {/* Main 2-Column Grid */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Left Column: Access & Alerts */}
+        {/* Left Column: System Updates, Access & Alerts */}
         <div className="space-y-4">
+          {/* System Updates (Manual Check + 1-Click Safe Update) */}
+          <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-100">System updates</h2>
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+                  <span className="font-mono text-zinc-200">
+                    v{updateStatus?.currentVersion ?? health?.version ?? '0.1.0'}
+                    {updateCheck?.currentCommit ? ` (${updateCheck.currentCommit})` : ''}
+                  </span>
+                  <span>Mode: {updateStatus?.installMode === 'docker' ? 'Docker' : updateStatus?.installMode === 'git' ? 'Git' : 'Standalone'}</span>
+                  <span>Checked: {formatRelativeTime(updateCheck?.checkedAt)}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={checkingUpdate || isUpdating}
+                onClick={() => void handleManualUpdateCheck()}
+                className="omni-press inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+              >
+                {checkingUpdate ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                {checkingUpdate ? 'Checking...' : 'Check for updates'}
+              </button>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-3 text-xs">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={updateStatus?.autoCheckEnabled !== false}
+                  onChange={(e) => void handleToggleAutoCheck(e.target.checked)}
+                  className="rounded border-zinc-700 accent-red-600"
+                />
+                Automatically check GitHub for new releases & commits
+              </label>
+              {updateStatus?.repo && (
+                <a
+                  href={`https://github.com/${updateStatus.repo}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-[11px] text-zinc-400 hover:text-zinc-200"
+                >
+                  {updateStatus.repo}
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+
+            {updateCheck?.error && (
+              <div className="mt-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                {updateCheck.error}
+              </div>
+            )}
+
+            {updateCheck && !updateCheck.error && !updateCheck.updateAvailable && !isUpdating && (
+              <div className="mt-3 flex items-center gap-2 rounded-lg bg-zinc-950 px-3 py-2 text-xs text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>Omni-RedRouter is up to date.</span>
+              </div>
+            )}
+
+            {updateCheck?.updateAvailable && (
+              <div className="mt-3 space-y-3 border-t border-zinc-800 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="font-medium text-zinc-100">
+                    {updateCheck.title ?? 'Update ready'}
+                    {updateCheck.latestRef && (
+                      <span className="ml-2 rounded bg-red-500/15 px-1.5 py-0.5 font-mono text-[11px] text-red-300">
+                        {updateCheck.latestRef}
+                      </span>
+                    )}
+                  </div>
+                  {updateCheck.releaseUrl && (
+                    <a
+                      href={updateCheck.releaseUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                    >
+                      GitHub diff <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+
+                {updateJob && (isUpdating || updateJob.phase === 'failed') ? (
+                  <UpdateProgressView
+                    job={updateJob}
+                    reconnecting={updateJob.phase === 'restarting'}
+                    showLogs={showUpdateLogs}
+                    onToggleLogs={() => setShowUpdateLogs((v) => !v)}
+                  />
+                ) : (
+                  <UpdateChangelogView check={updateCheck} />
+                )}
+
+                {updateJob?.phase === 'failed' && updateJob.dirtyFiles.length > 0 && (
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={autoStash}
+                      onChange={(e) => setAutoStash(e.target.checked)}
+                      className="rounded border-zinc-700 accent-red-600"
+                    />
+                    Auto-stash local tracked edits before updating
+                  </label>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                    Auto-snapshots SQLite DB; preserves accounts & plugins
+                  </span>
+                  {updateStatus?.canSelfUpdate ? (
+                    <button
+                      type="button"
+                      disabled={applyingUpdate || isUpdating}
+                      onClick={() => void handleApplyUpdate()}
+                      className="omni-press inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                    >
+                      {applyingUpdate || isUpdating ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ArrowUpCircle className="h-3.5 w-3.5" />
+                      )}
+                      {isUpdating ? 'Updating...' : 'Update now'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(
+                          'docker-update',
+                          'docker compose pull && docker compose up -d',
+                          'Copied Docker update command'
+                        )
+                      }
+                      className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                    >
+                      {copiedId === 'docker-update' ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      Copy Docker update
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+
           {/* Users & RBAC */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
             <div className="flex items-center justify-between gap-2">
@@ -406,7 +610,7 @@ export function SettingsView() {
                 type="button"
                 disabled={addingUser}
                 onClick={() => void handleAddUser()}
-                className="omni-press inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50 sm:col-span-3"
+                className="omni-press inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50 sm:col-span-3"
               >
                 <UserPlus className="h-3.5 w-3.5 shrink-0" /> Add user
               </button>
@@ -530,8 +734,19 @@ export function SettingsView() {
           </section>
         </div>
 
-        {/* Right Column: Cache, MCP, Metrics & Backup */}
+        {/* Right Column: Portable Backup/Import + Cache, MCP & Metrics */}
         <div className="space-y-4">
+          {/* Portable Backup, Export & Import */}
+          <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
+            <div className="mb-4">
+              <h2 className="text-sm font-semibold text-zinc-100">Accounts and backup export / import</h2>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                Export connected accounts or your entire configuration into a portable file and restore it anytime without retyping credentials.
+              </p>
+            </div>
+            <PortabilityPanel initialTab="export" initialScope="accounts" allowFullScope={true} />
+          </section>
+
           {/* Flat Divided Cache + MCP + Metrics Panel */}
           <section className="divide-y divide-zinc-800 rounded-xl border border-zinc-800 bg-zinc-900/60">
             {/* Response Cache */}
@@ -632,72 +847,6 @@ export function SettingsView() {
                 </pre>
               )}
             </div>
-          </section>
-
-          {/* Encrypted Backup */}
-          <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold text-zinc-100">Encrypted backup</h2>
-                <p className="mt-0.5 text-xs text-zinc-400">
-                  AES-256-GCM snapshot of connections, combos, endpoints, and limits.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={exportingBackup}
-                onClick={() => void handleExportBackup()}
-                className="omni-press inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
-              >
-                <Download className="h-3.5 w-3.5" />
-                {exportingBackup ? 'Exporting...' : 'Export bundle'}
-              </button>
-            </div>
-
-            {backupOut && (
-              <div className="mt-4 space-y-2.5 border-t border-zinc-800 pt-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    Ready ({formatBytes(backupOut)})
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void copyText('backup-bundle', backupOut, 'Copied backup bundle')}
-                      className="omni-press inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-                    >
-                      {copiedId === 'backup-bundle' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                      Copy
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadBackup}
-                      className="omni-press inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-                    >
-                      <FileDown className="h-3 w-3" /> Download
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowBackupRaw((v) => !v)}
-                      className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-400 hover:text-zinc-200"
-                    >
-                      {showBackupRaw ? 'Hide' : 'Inspect'}
-                    </button>
-                  </div>
-                </div>
-
-                {showBackupRaw && (
-                  <textarea
-                    readOnly
-                    rows={4}
-                    aria-label="Encrypted backup bundle"
-                    value={backupOut}
-                    className="w-full rounded-lg bg-zinc-950 p-2.5 font-mono text-[11px] text-emerald-300 outline-none select-all"
-                  />
-                )}
-              </div>
-            )}
           </section>
         </div>
       </div>

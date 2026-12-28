@@ -184,6 +184,112 @@ export interface ProviderItem {
   hasQuotaSync: boolean;
 }
 
+export interface ChangelogEntry {
+  sha?: string;
+  message: string;
+  author?: string;
+  date?: string;
+  url?: string;
+}
+
+export interface UpdateCheckResult {
+  checkedAt: number;
+  currentVersion: string;
+  currentCommit: string | null;
+  currentBranch: string | null;
+  installMode: 'git' | 'docker' | 'unknown';
+  canSelfUpdate: boolean;
+  repo: string;
+  updateAvailable: boolean;
+  channel: 'release' | 'commits' | null;
+  latestRef: string | null;
+  latestVersion: string | null;
+  title: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  releaseNotes: string | null;
+  commits: ChangelogEntry[];
+  aheadBy: number;
+  dismissed: boolean;
+  autoCheckEnabled: boolean;
+  error: string | null;
+}
+
+export interface UpdateJobState {
+  phase:
+    | 'idle'
+    | 'backing_up'
+    | 'fetching'
+    | 'pulling'
+    | 'installing'
+    | 'building'
+    | 'restarting'
+    | 'completed'
+    | 'failed';
+  startedAt: number | null;
+  finishedAt: number | null;
+  targetRef: string | null;
+  backupPath: string | null;
+  previousCommit: string | null;
+  rolledBack: boolean;
+  dirtyFiles: string[];
+  steps: Array<{ id: string; label: string; status: 'pending' | 'running' | 'done' | 'failed' }>;
+  logs: string[];
+  error: string | null;
+}
+
+export interface UpdateStatusResponse {
+  check: UpdateCheckResult | null;
+  job: UpdateJobState;
+  autoCheckEnabled: boolean;
+  currentVersion: string;
+  installMode: 'git' | 'docker' | 'unknown';
+  canSelfUpdate: boolean;
+  repo: string;
+}
+
+export interface ImportSectionPreview {
+  total: number;
+  newCount: number;
+  conflictCount: number;
+}
+
+export interface ImportPreviewData {
+  sourceFormat: 'portable-encrypted' | 'portable-json' | 'legacy-master-key';
+  scope: 'accounts' | 'full';
+  exportedAt: number;
+  appVersion?: string;
+  accounts: ImportSectionPreview & {
+    byProvider: Array<{ providerId: string; count: number; conflictCount: number }>;
+    items: Array<{ id: string; providerId: string; label: string; enabled: boolean; conflict: boolean }>;
+  };
+  combos: ImportSectionPreview;
+  endpoints: ImportSectionPreview;
+  budgets: ImportSectionPreview;
+  alertChannels: ImportSectionPreview;
+}
+
+export interface ImportPreviewResponse {
+  needsPassphrase: boolean;
+  sourceFormat?: 'portable-encrypted' | 'portable-json' | 'legacy-master-key';
+  scope?: 'accounts' | 'full';
+  exportedAt?: number;
+  preview?: ImportPreviewData;
+}
+
+export interface ImportApplyResponse {
+  ok: boolean;
+  result: {
+    mode: 'skip' | 'overwrite' | 'replace';
+    scope: 'accounts' | 'full';
+    accounts: { imported: number; updated: number; skipped: number };
+    combos: { imported: number; updated: number; skipped: number };
+    endpoints: { imported: number; updated: number; skipped: number };
+    budgets: { imported: number; updated: number; skipped: number };
+    alertChannels: { imported: number; updated: number; skipped: number };
+  };
+}
+
 export async function apiFetch<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -191,6 +297,13 @@ export async function apiFetch<T = unknown>(url: string, init?: RequestInit): Pr
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
+    try {
+      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      if (parsed.error) throw new Error(parsed.error);
+      if (parsed.message) throw new Error(parsed.message);
+    } catch (e) {
+      if (e instanceof Error && text.startsWith('{') && e.message !== text) throw e;
+    }
     throw new Error(text || `HTTP ${res.status}`);
   }
   return (await res.json()) as T;
@@ -232,6 +345,8 @@ export function useLiveEvents(paused: boolean) {
     es.addEventListener('request.finish', push);
     es.addEventListener('request.failover', push);
     es.addEventListener('plugin.reloaded', push);
+    es.addEventListener('update.available', push);
+    es.addEventListener('update.progress', push);
     return () => es.close();
   }, [paused]);
 

@@ -1,0 +1,746 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { OmniEventBus } from '@omni/core';
+import type { OmniDatabase, OmniRepositories } from '@omni/db';
+import { getAppVersion, REPO_ROOT } from './version.ts';
+
+const execFileAsync = promisify(execFile);
+
+export type UpdateChannel = 'release' | 'commits';
+export type InstallMode = 'git' | 'docker' | 'unknown';
+export type UpdatePhase =
+  | 'idle'
+  | 'backing_up'
+  | 'fetching'
+  | 'pulling'
+  | 'installing'
+  | 'building'
+  | 'restarting'
+  | 'completed'
+  | 'failed';
+
+export interface ChangelogEntry {
+  sha?: string;
+  message: string;
+  author?: string;
+  date?: string;
+  url?: string;
+}
+
+export interface UpdateCheckResult {
+  checkedAt: number;
+  currentVersion: string;
+  currentCommit: string | null;
+  currentBranch: string | null;
+  installMode: InstallMode;
+  canSelfUpdate: boolean;
+  repo: string;
+  updateAvailable: boolean;
+  channel: UpdateChannel | null;
+  latestRef: string | null;
+  latestVersion: string | null;
+  title: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  releaseNotes: string | null;
+  commits: ChangelogEntry[];
+  aheadBy: number;
+  dismissed: boolean;
+  autoCheckEnabled: boolean;
+  error: string | null;
+}
+
+export interface UpdateStepState {
+  id: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'failed';
+}
+
+export interface UpdateJobState {
+  phase: UpdatePhase;
+  startedAt: number | null;
+  finishedAt: number | null;
+  targetRef: string | null;
+  backupPath: string | null;
+  previousCommit: string | null;
+  rolledBack: boolean;
+  dirtyFiles: string[];
+  steps: UpdateStepState[];
+  logs: string[];
+  error: string | null;
+}
+
+export interface ExecCommandResult {
+  stdout: string;
+  stderr: string;
+}
+
+export type ExecCommandFn = (
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; timeoutMs?: number }
+) => Promise<ExecCommandResult>;
+
+export interface UpdateServiceOptions {
+  db: OmniDatabase;
+  repos: OmniRepositories;
+  eventBus: OmniEventBus;
+  dataDir: string;
+  repoRoot?: string;
+  repoSlug?: string;
+  githubToken?: string;
+  fetchImpl?: typeof globalThis.fetch;
+  execImpl?: ExecCommandFn;
+  installModeOverride?: InstallMode;
+  onBeforeRestart?: () => Promise<void> | void;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) => {
+    const clean = v.trim().replace(/^v/i, '');
+    const [corePart = '0.0.0', prePart = ''] = clean.split('-', 2);
+    const nums = corePart.split('.').map((n) => Number.parseInt(n, 10) || 0);
+    return {
+      major: nums[0] ?? 0,
+      minor: nums[1] ?? 0,
+      patch: nums[2] ?? 0,
+      pre: prePart,
+    };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  if (pa.pre !== pb.pre) return pa.pre > pb.pre ? 1 : -1;
+  return 0;
+}
+
+async function defaultExecImpl(
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; timeoutMs?: number }
+): Promise<ExecCommandResult> {
+  const isWin = process.platform === 'win32';
+  const useShell = isWin && (cmd === 'pnpm' || cmd.endsWith('.cmd'));
+  const resolvedCmd = useShell ? 'pnpm.cmd' : cmd;
+  const { stdout, stderr } = await execFileAsync(resolvedCmd, args, {
+    cwd: opts.cwd,
+    timeout: opts.timeoutMs ?? 180_000,
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+    shell: useShell,
+  });
+  return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+}
+
+function createInitialSteps(): UpdateStepState[] {
+  return [
+    { id: 'backing_up', label: 'Snapshot SQLite database', status: 'pending' },
+    { id: 'fetching', label: 'Fetch updates from GitHub', status: 'pending' },
+    { id: 'pulling', label: 'Apply new version cleanly', status: 'pending' },
+    { id: 'installing', label: 'Install dependencies', status: 'pending' },
+    { id: 'building', label: 'Build dashboard bundle', status: 'pending' },
+    { id: 'restarting', label: 'Restart gateway safely', status: 'pending' },
+  ];
+}
+
+function createIdleJob(): UpdateJobState {
+  return {
+    phase: 'idle',
+    startedAt: null,
+    finishedAt: null,
+    targetRef: null,
+    backupPath: null,
+    previousCommit: null,
+    rolledBack: false,
+    dirtyFiles: [],
+    steps: createInitialSteps(),
+    logs: [],
+    error: null,
+  };
+}
+
+export class UpdateService {
+  private readonly db: OmniDatabase;
+  private readonly repos: OmniRepositories;
+  private readonly eventBus: OmniEventBus;
+  private readonly dataDir: string;
+  private readonly repoRoot: string;
+  private readonly repoSlug: string;
+  private readonly githubToken?: string;
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly execImpl: ExecCommandFn;
+  private readonly installModeOverride?: InstallMode;
+  private onBeforeRestart?: () => Promise<void> | void;
+
+  private lastCheck: UpdateCheckResult | null = null;
+  private releaseEtag: string | null = null;
+  private cachedReleasePayload: Record<string, unknown> | null = null;
+  private job: UpdateJobState = createIdleJob();
+  private checkInFlight: Promise<UpdateCheckResult> | null = null;
+  private startupTimer: ReturnType<typeof setTimeout> | null = null;
+  private intervalTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(opts: UpdateServiceOptions) {
+    this.db = opts.db;
+    this.repos = opts.repos;
+    this.eventBus = opts.eventBus;
+    this.dataDir = opts.dataDir;
+    this.repoRoot = opts.repoRoot ?? REPO_ROOT;
+    this.repoSlug = (opts.repoSlug ?? process.env.OMNI_UPDATE_REPO ?? 'agentx0x/Omni-RedRouter').trim();
+    this.githubToken = opts.githubToken ?? process.env.GITHUB_TOKEN;
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+    this.execImpl = opts.execImpl ?? defaultExecImpl;
+    this.installModeOverride = opts.installModeOverride;
+    this.onBeforeRestart = opts.onBeforeRestart;
+  }
+
+  setRestartHandler(fn: () => Promise<void> | void): void {
+    this.onBeforeRestart = fn;
+  }
+
+  isAutoCheckEnabled(): boolean {
+    const saved = this.repos.getSetting<boolean>('update_auto_check');
+    return saved !== false;
+  }
+
+  setAutoCheckEnabled(enabled: boolean): void {
+    this.repos.setSetting('update_auto_check', enabled);
+    if (this.lastCheck) {
+      this.lastCheck = { ...this.lastCheck, autoCheckEnabled: enabled };
+    }
+  }
+
+  getDismissedRef(): string | null {
+    return this.repos.getSetting<string>('update_dismissed_ref');
+  }
+
+  dismissUpdate(ref: string): void {
+    const clean = ref.trim();
+    if (!clean) return;
+    this.repos.setSetting('update_dismissed_ref', clean);
+    if (this.lastCheck && this.lastCheck.latestRef === clean) {
+      this.lastCheck = { ...this.lastCheck, dismissed: true };
+    }
+  }
+
+  detectInstallMode(): InstallMode {
+    if (this.installModeOverride) return this.installModeOverride;
+    if (process.env.OMNI_INSTALL_MODE === 'docker' || fs.existsSync('/.dockerenv')) {
+      return 'docker';
+    }
+    if (fs.existsSync(path.join(this.repoRoot, '.git'))) {
+      return 'git';
+    }
+    return 'unknown';
+  }
+
+  getStatus(): {
+    check: UpdateCheckResult | null;
+    job: UpdateJobState;
+    autoCheckEnabled: boolean;
+    currentVersion: string;
+    installMode: InstallMode;
+    canSelfUpdate: boolean;
+    repo: string;
+  } {
+    const installMode = this.detectInstallMode();
+    return {
+      check: this.lastCheck,
+      job: { ...this.job, steps: this.job.steps.map((s) => ({ ...s })), logs: [...this.job.logs], dirtyFiles: [...this.job.dirtyFiles] },
+      autoCheckEnabled: this.isAutoCheckEnabled(),
+      currentVersion: getAppVersion(this.repoRoot),
+      installMode,
+      canSelfUpdate: installMode === 'git',
+      repo: this.repoSlug,
+    };
+  }
+
+  startBackgroundPolling(opts: { initialDelayMs?: number; intervalMs?: number } = {}): void {
+    this.stopBackgroundPolling();
+    const initialDelay = opts.initialDelayMs ?? 15_000;
+    const intervalMs = opts.intervalMs ?? 6 * 3600_000;
+
+    this.startupTimer = setTimeout(() => {
+      if (this.isAutoCheckEnabled()) {
+        void this.checkForUpdates().catch(() => {});
+      }
+    }, initialDelay);
+    this.startupTimer.unref();
+
+    this.intervalTimer = setInterval(() => {
+      if (this.isAutoCheckEnabled()) {
+        void this.checkForUpdates().catch(() => {});
+      }
+    }, intervalMs);
+    this.intervalTimer.unref();
+  }
+
+  stopBackgroundPolling(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
+    if (this.intervalTimer) {
+      clearInterval(this.intervalTimer);
+      this.intervalTimer = null;
+    }
+  }
+
+  private async getLocalGitInfo(installMode: InstallMode): Promise<{ commit: string | null; fullCommit: string | null; branch: string | null }> {
+    if (installMode !== 'git') return { commit: null, fullCommit: null, branch: null };
+    try {
+      const [revRes, branchRes] = await Promise.all([
+        this.execImpl('git', ['rev-parse', 'HEAD'], { cwd: this.repoRoot, timeoutMs: 10_000 }),
+        this.execImpl('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: this.repoRoot, timeoutMs: 10_000 }).catch(() => ({
+          stdout: 'main',
+          stderr: '',
+        })),
+      ]);
+      const fullCommit = revRes.stdout.trim() || null;
+      const commit = fullCommit ? fullCommit.slice(0, 7) : null;
+      const rawBranch = branchRes.stdout.trim();
+      const branch = rawBranch && rawBranch !== 'HEAD' ? rawBranch : 'main';
+      return { commit, fullCommit, branch };
+    } catch {
+      return { commit: null, fullCommit: null, branch: null };
+    }
+  }
+
+  private githubHeaders(currentVersion: string, etag?: string | null): Record<string, string> {
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `Omni-RedRouter/${currentVersion}`,
+    };
+    if (this.githubToken) {
+      headers.Authorization = `Bearer ${this.githubToken}`;
+    }
+    if (etag) {
+      headers['If-None-Match'] = etag;
+    }
+    return headers;
+  }
+
+  async checkForUpdates(opts: { force?: boolean } = {}): Promise<UpdateCheckResult> {
+    if (this.checkInFlight && !opts.force) {
+      return this.checkInFlight;
+    }
+    const run = this.performCheck(opts.force === true).finally(() => {
+      this.checkInFlight = null;
+    });
+    this.checkInFlight = run;
+    return run;
+  }
+
+  private async performCheck(force: boolean): Promise<UpdateCheckResult> {
+    const currentVersion = getAppVersion(this.repoRoot);
+    const installMode = this.detectInstallMode();
+    const canSelfUpdate = installMode === 'git';
+    const gitInfo = await this.getLocalGitInfo(installMode);
+    const autoCheckEnabled = this.isAutoCheckEnabled();
+    const dismissedRef = this.getDismissedRef();
+
+    const base: UpdateCheckResult = {
+      checkedAt: Date.now(),
+      currentVersion,
+      currentCommit: gitInfo.commit,
+      currentBranch: gitInfo.branch,
+      installMode,
+      canSelfUpdate,
+      repo: this.repoSlug,
+      updateAvailable: false,
+      channel: null,
+      latestRef: null,
+      latestVersion: null,
+      title: null,
+      releaseUrl: `https://github.com/${this.repoSlug}`,
+      publishedAt: null,
+      releaseNotes: null,
+      commits: [],
+      aheadBy: 0,
+      dismissed: false,
+      autoCheckEnabled,
+      error: null,
+    };
+
+    try {
+      // 1. Check latest GitHub Release first
+      let releaseData: Record<string, unknown> | null = null;
+      const relUrl = `https://api.github.com/repos/${this.repoSlug}/releases/latest`;
+      const relRes = await this.fetchImpl(relUrl, {
+        headers: this.githubHeaders(currentVersion, force ? null : this.releaseEtag),
+      });
+
+      if (relRes.status === 304 && this.cachedReleasePayload) {
+        releaseData = this.cachedReleasePayload;
+      } else if (relRes.ok) {
+        releaseData = (await relRes.json()) as Record<string, unknown>;
+        this.cachedReleasePayload = releaseData;
+        this.releaseEtag = relRes.headers.get('etag');
+      } else if (relRes.status !== 404) {
+        const rateLimitRem = relRes.headers.get('x-ratelimit-remaining');
+        if (relRes.status === 403 && rateLimitRem === '0') {
+          base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
+          this.lastCheck = base;
+          return base;
+        }
+      }
+
+      if (releaseData && typeof releaseData.tag_name === 'string') {
+        const tag = releaseData.tag_name.trim();
+        const latestVer = tag.replace(/^v/i, '');
+        if (compareSemver(latestVer, currentVersion) > 0) {
+          const result: UpdateCheckResult = {
+            ...base,
+            updateAvailable: true,
+            channel: 'release',
+            latestRef: tag,
+            latestVersion: latestVer,
+            title: typeof releaseData.name === 'string' && releaseData.name.trim() ? releaseData.name.trim() : tag,
+            releaseUrl: typeof releaseData.html_url === 'string' ? releaseData.html_url : base.releaseUrl,
+            publishedAt: typeof releaseData.published_at === 'string' ? releaseData.published_at : null,
+            releaseNotes: typeof releaseData.body === 'string' ? releaseData.body.trim() : null,
+            aheadBy: 1,
+            dismissed: dismissedRef === tag,
+          };
+
+          // Best-effort: fetch commits between currentCommit and tag for extra context
+          if (gitInfo.fullCommit) {
+            try {
+              const cmpRes = await this.fetchImpl(
+                `https://api.github.com/repos/${this.repoSlug}/compare/${gitInfo.fullCommit}...${encodeURIComponent(tag)}`,
+                { headers: this.githubHeaders(currentVersion) }
+              );
+              if (cmpRes.ok) {
+                const cmp = (await cmpRes.json()) as {
+                  ahead_by?: number;
+                  commits?: Array<{
+                    sha?: string;
+                    html_url?: string;
+                    commit?: { message?: string; author?: { name?: string; date?: string } };
+                  }>;
+                };
+                if (typeof cmp.ahead_by === 'number' && cmp.ahead_by > 0) {
+                  result.aheadBy = cmp.ahead_by;
+                }
+                if (Array.isArray(cmp.commits)) {
+                  result.commits = cmp.commits
+                    .slice(-25)
+                    .reverse()
+                    .map((c) => ({
+                      sha: c.sha?.slice(0, 7),
+                      message: (c.commit?.message ?? '').split('\n')[0] ?? '',
+                      author: c.commit?.author?.name,
+                      date: c.commit?.author?.date,
+                      url: c.html_url,
+                    }))
+                    .filter((c) => c.message.length > 0);
+                }
+              }
+            } catch {
+              // Supplemental commits are optional
+            }
+          }
+
+          this.lastCheck = result;
+          if (!result.dismissed) {
+            this.eventBus.emit({
+              type: 'update.available',
+              ts: Date.now(),
+              latestRef: result.latestRef!,
+              latestVersion: result.latestVersion!,
+              channel: 'release',
+              aheadBy: result.aheadBy,
+            });
+          }
+          return result;
+        }
+      }
+
+      // 2. Fallback: compare local commit against origin main branch
+      const targetBranch = 'main';
+      if (gitInfo.fullCommit) {
+        const cmpRes = await this.fetchImpl(
+          `https://api.github.com/repos/${this.repoSlug}/compare/${gitInfo.fullCommit}...${targetBranch}`,
+          { headers: this.githubHeaders(currentVersion) }
+        );
+        if (cmpRes.ok) {
+          const cmp = (await cmpRes.json()) as {
+            status?: string;
+            ahead_by?: number;
+            html_url?: string;
+            commits?: Array<{
+              sha?: string;
+              html_url?: string;
+              commit?: { message?: string; author?: { name?: string; date?: string } };
+            }>;
+          };
+          const aheadBy = Number(cmp.ahead_by ?? 0);
+          if ((cmp.status === 'ahead' || cmp.status === 'diverged') && aheadBy > 0 && Array.isArray(cmp.commits) && cmp.commits.length > 0) {
+            const newest = cmp.commits[cmp.commits.length - 1]!;
+            const latestSha = (newest.sha ?? '').slice(0, 7);
+            const commits: ChangelogEntry[] = cmp.commits
+              .slice(-25)
+              .reverse()
+              .map((c) => ({
+                sha: c.sha?.slice(0, 7),
+                message: (c.commit?.message ?? '').split('\n')[0] ?? '',
+                author: c.commit?.author?.name,
+                date: c.commit?.author?.date,
+                url: c.html_url,
+              }))
+              .filter((c) => c.message.length > 0);
+
+            const result: UpdateCheckResult = {
+              ...base,
+              updateAvailable: true,
+              channel: 'commits',
+              latestRef: latestSha,
+              latestVersion: latestSha,
+              title: `${aheadBy} new ${aheadBy === 1 ? 'update' : 'updates'} on ${targetBranch}`,
+              releaseUrl: cmp.html_url ?? `https://github.com/${this.repoSlug}/commits/${targetBranch}`,
+              publishedAt: newest.commit?.author?.date ?? null,
+              releaseNotes: null,
+              commits,
+              aheadBy,
+              dismissed: dismissedRef === latestSha,
+            };
+            this.lastCheck = result;
+            if (!result.dismissed) {
+              this.eventBus.emit({
+                type: 'update.available',
+                ts: Date.now(),
+                latestRef: latestSha,
+                latestVersion: latestSha,
+                channel: 'commits',
+                aheadBy,
+              });
+            }
+            return result;
+          }
+        } else if (cmpRes.status === 403 && cmpRes.headers.get('x-ratelimit-remaining') === '0') {
+          base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
+        }
+      }
+
+      this.lastCheck = base;
+      return base;
+    } catch (err) {
+      base.error = err instanceof Error ? err.message : 'Failed to reach GitHub';
+      this.lastCheck = base;
+      return base;
+    }
+  }
+
+  private updateStep(id: string, status: UpdateStepState['status']): void {
+    this.job.steps = this.job.steps.map((s) => (s.id === id ? { ...s, status } : s));
+  }
+
+  private setPhase(phase: UpdatePhase, logLine?: string): void {
+    this.job.phase = phase;
+    if (logLine) {
+      this.job.logs.push(`[${new Date().toISOString().slice(11, 19)}] ${logLine}`);
+      if (this.job.logs.length > 80) this.job.logs.shift();
+    }
+    this.eventBus.emit({
+      type: 'update.progress',
+      ts: Date.now(),
+      phase,
+      error: this.job.error,
+    });
+  }
+
+  private pruneOldBackups(backupsDir: string, keep = 10): void {
+    try {
+      if (!fs.existsSync(backupsDir)) return;
+      const files = fs
+        .readdirSync(backupsDir)
+        .filter((f) => f.startsWith('omni-pre-update-') && f.endsWith('.sqlite'))
+        .sort()
+        .reverse();
+      for (const old of files.slice(keep)) {
+        fs.unlinkSync(path.join(backupsDir, old));
+      }
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+
+  startApplyUpdate(opts: { autoStash?: boolean } = {}): { started: boolean; error?: string; job: UpdateJobState } {
+    const activePhases: UpdatePhase[] = ['backing_up', 'fetching', 'pulling', 'installing', 'building', 'restarting'];
+    if (activePhases.includes(this.job.phase)) {
+      return { started: false, error: 'An update is already in progress', job: this.getStatus().job };
+    }
+    const installMode = this.detectInstallMode();
+    if (installMode !== 'git') {
+      return {
+        started: false,
+        error:
+          installMode === 'docker'
+            ? 'Docker installation detected. Run `docker compose pull && docker compose up -d` on the host to update safely.'
+            : 'Self-update requires a Git clone installation.',
+        job: this.getStatus().job,
+      };
+    }
+
+    this.job = {
+      ...createIdleJob(),
+      phase: 'backing_up',
+      startedAt: Date.now(),
+      targetRef: this.lastCheck?.latestRef ?? 'origin/main',
+    };
+
+    void this.runApplyPipeline(opts.autoStash === true);
+    return { started: true, job: this.getStatus().job };
+  }
+
+  async runApplyPipeline(autoStash = false): Promise<UpdateJobState> {
+    let previousCommit: string | null = null;
+    let didStash = false;
+    let didPull = false;
+
+    try {
+      // Pre-flight: record current commit & check dirty tracked files
+      const revRes = await this.execImpl('git', ['rev-parse', 'HEAD'], { cwd: this.repoRoot, timeoutMs: 10_000 });
+      previousCommit = revRes.stdout.trim() || null;
+      this.job.previousCommit = previousCommit;
+
+      const statusRes = await this.execImpl('git', ['status', '--porcelain'], { cwd: this.repoRoot, timeoutMs: 10_000 });
+      const dirtyTracked = statusRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.length > 0 && !l.startsWith('??'));
+
+      if (dirtyTracked.length > 0 && !autoStash) {
+        this.job.dirtyFiles = dirtyTracked.slice(0, 12);
+        throw new Error(
+          `Local uncommitted changes detected in ${dirtyTracked.length} tracked file(s). Enable "Auto-stash local edits" to safely stash them before updating.`
+        );
+      }
+
+      // Step 1: Atomic SQLite database backup (data/omni.sqlite + master.key + plugins are gitignored & preserved)
+      this.updateStep('backing_up', 'running');
+      this.setPhase('backing_up', 'Creating atomic pre-update SQLite backup...');
+      if (this.db.dbPath !== ':memory:') {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const backupsDir = path.join(this.dataDir, 'backups');
+        const backupFile = path.join(backupsDir, `omni-pre-update-${stamp}.sqlite`);
+        this.db.backupToFile(backupFile);
+        this.pruneOldBackups(backupsDir, 10);
+        this.job.backupPath = backupFile;
+        this.setPhase('backing_up', `Saved DB snapshot: ${path.basename(backupFile)}`);
+      } else {
+        this.setPhase('backing_up', 'In-memory DB detected; skipped file snapshot.');
+      }
+      this.updateStep('backing_up', 'done');
+
+      // Step 2: Fetch from origin
+      this.updateStep('fetching', 'running');
+      this.setPhase('fetching', 'Fetching latest tags and commits from GitHub...');
+      if (dirtyTracked.length > 0 && autoStash) {
+        await this.execImpl('git', ['stash', 'push', '-m', `omni-auto-update-${Date.now()}`], {
+          cwd: this.repoRoot,
+          timeoutMs: 30_000,
+        });
+        didStash = true;
+        this.setPhase('fetching', 'Stashed local tracked changes safely.');
+      }
+      await this.execImpl('git', ['fetch', 'origin', '--tags'], { cwd: this.repoRoot, timeoutMs: 60_000 });
+      this.updateStep('fetching', 'done');
+
+      // Step 3: Fast-forward pull / merge
+      this.updateStep('pulling', 'running');
+      const branch = this.lastCheck?.currentBranch || 'main';
+      if (this.lastCheck?.channel === 'release' && this.lastCheck.latestRef) {
+        this.setPhase('pulling', `Applying release ${this.lastCheck.latestRef}...`);
+        try {
+          await this.execImpl('git', ['merge', '--ff-only', this.lastCheck.latestRef], {
+            cwd: this.repoRoot,
+            timeoutMs: 60_000,
+          });
+        } catch {
+          await this.execImpl('git', ['pull', '--ff-only', 'origin', branch], {
+            cwd: this.repoRoot,
+            timeoutMs: 60_000,
+          });
+        }
+      } else {
+        this.setPhase('pulling', `Fast-forwarding ${branch} from origin/${branch}...`);
+        await this.execImpl('git', ['pull', '--ff-only', 'origin', branch], {
+          cwd: this.repoRoot,
+          timeoutMs: 60_000,
+        });
+      }
+      didPull = true;
+      this.updateStep('pulling', 'done');
+
+      // Step 4: Install dependencies
+      this.updateStep('installing', 'running');
+      this.setPhase('installing', 'Installing updated workspace dependencies (pnpm install)...');
+      try {
+        await this.execImpl('pnpm', ['install', '--frozen-lockfile'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+      } catch {
+        this.setPhase('installing', 'Lockfile changed; running pnpm install...');
+        await this.execImpl('pnpm', ['install'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+      }
+      this.updateStep('installing', 'done');
+
+      // Step 5: Build dashboard static assets
+      this.updateStep('building', 'running');
+      this.setPhase('building', 'Building updated dashboard bundle...');
+      await this.execImpl('pnpm', ['--filter', '@omni/dashboard', 'build'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+      this.updateStep('building', 'done');
+
+      // Step 6: Graceful restart
+      this.updateStep('restarting', 'running');
+      this.setPhase('restarting', 'Update built successfully. Restarting gateway...');
+      this.job.finishedAt = Date.now();
+
+      if (this.onBeforeRestart) {
+        // Give SSE & polling clients a brief window to receive the restarting phase
+        await new Promise((r) => setTimeout(r, 350));
+        await this.onBeforeRestart();
+      } else {
+        this.updateStep('restarting', 'done');
+        this.setPhase('completed', 'Update completed.');
+      }
+
+      return this.getStatus().job;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.job.error = msg;
+      this.job.finishedAt = Date.now();
+
+      for (const step of this.job.steps) {
+        if (step.status === 'running') step.status = 'failed';
+      }
+
+      // Automatic rollback so the gateway is never left in a half-updated state
+      if (didPull && previousCommit) {
+        try {
+          this.setPhase('failed', `Update failed (${msg}). Rolling back to ${previousCommit.slice(0, 7)}...`);
+          await this.execImpl('git', ['reset', '--hard', previousCommit], { cwd: this.repoRoot, timeoutMs: 30_000 });
+          if (didStash) {
+            await this.execImpl('git', ['stash', 'pop'], { cwd: this.repoRoot, timeoutMs: 30_000 }).catch(() => {});
+          }
+          this.job.rolledBack = true;
+          this.setPhase('failed', 'Rollback succeeded. Your previous version and data remain intact.');
+        } catch (rbErr) {
+          this.setPhase('failed', `Rollback warning: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+        }
+      } else {
+        if (didStash) {
+          await this.execImpl('git', ['stash', 'pop'], { cwd: this.repoRoot, timeoutMs: 30_000 }).catch(() => {});
+        }
+        this.setPhase('failed', `Update aborted: ${msg}`);
+      }
+
+      return this.getStatus().job;
+    }
+  }
+}

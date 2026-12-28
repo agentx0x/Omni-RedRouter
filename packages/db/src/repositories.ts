@@ -1,6 +1,92 @@
 import crypto from 'node:crypto';
 import type { OmniDatabase } from './client.ts';
-import { decryptJson, encryptJson, generateApiKey, hashApiKey, hashPassword, verifyPassword } from './crypto.ts';
+import {
+  decryptJson,
+  decryptWithPassphrase,
+  encryptJson,
+  encryptWithPassphrase,
+  generateApiKey,
+  hashApiKey,
+  hashPassword,
+  verifyPassword,
+} from './crypto.ts';
+
+export type ExportScope = 'accounts' | 'full';
+export type ImportConflictMode = 'skip' | 'overwrite' | 'replace';
+
+export interface PortableConnectionEntry {
+  id: string;
+  providerId: string;
+  label: string;
+  priority: number;
+  enabled: boolean;
+  credential: Record<string, unknown>;
+  settings: Record<string, unknown>;
+}
+
+export interface PortableAlertChannelEntry {
+  id: string;
+  type: string;
+  url: string;
+  enabled: boolean;
+}
+
+export interface PortableExportData {
+  connections: PortableConnectionEntry[];
+  combos?: ComboRecord[];
+  endpoints?: EndpointRecord[];
+  budgets?: BudgetRecord[];
+  alertChannels?: PortableAlertChannelEntry[];
+}
+
+export interface PortableExportEnvelope {
+  format: 'omni-redrouter-export';
+  schemaVersion: 1;
+  scope: ExportScope;
+  encrypted: boolean;
+  exportedAt: number;
+  appVersion: string;
+  payload: string | PortableExportData;
+}
+
+export interface ParsedBackupBundle {
+  sourceFormat: 'portable-encrypted' | 'portable-json' | 'legacy-master-key';
+  scope: ExportScope;
+  exportedAt: number;
+  appVersion?: string;
+  data: PortableExportData;
+}
+
+export interface ImportSectionPreview {
+  total: number;
+  newCount: number;
+  conflictCount: number;
+}
+
+export interface ImportPreview {
+  sourceFormat: ParsedBackupBundle['sourceFormat'];
+  scope: ExportScope;
+  exportedAt: number;
+  appVersion?: string;
+  accounts: ImportSectionPreview & {
+    byProvider: Array<{ providerId: string; count: number; conflictCount: number }>;
+    items: Array<{ id: string; providerId: string; label: string; enabled: boolean; conflict: boolean }>;
+  };
+  combos: ImportSectionPreview;
+  endpoints: ImportSectionPreview;
+  budgets: ImportSectionPreview;
+  alertChannels: ImportSectionPreview;
+}
+
+export interface ImportResult {
+  mode: ImportConflictMode;
+  scope: ExportScope;
+  accounts: { imported: number; updated: number; skipped: number };
+  combos: { imported: number; updated: number; skipped: number };
+  endpoints: { imported: number; updated: number; skipped: number };
+  budgets: { imported: number; updated: number; skipped: number };
+  alertChannels: { imported: number; updated: number; skipped: number };
+}
 
 export interface ConnectionRecord {
   id: string;
@@ -974,5 +1060,511 @@ export class OmniRepositories {
       connections: this.listConnections(),
     };
     return encryptJson(payload, this.masterKey);
+  }
+
+  exportPortableBundle(opts: {
+    scope: ExportScope;
+    passphrase?: string;
+    connectionIds?: string[];
+    appVersion?: string;
+  }): PortableExportEnvelope {
+    const allConns = this.listConnections();
+    const selectedConns =
+      opts.connectionIds && opts.connectionIds.length > 0
+        ? allConns.filter((c) => opts.connectionIds!.includes(c.id))
+        : allConns;
+
+    const connections: PortableConnectionEntry[] = selectedConns.map((c) => ({
+      id: c.id,
+      providerId: c.providerId,
+      label: c.label,
+      priority: c.priority,
+      enabled: c.enabled,
+      credential: c.credential,
+      settings: c.settings,
+    }));
+
+    const data: PortableExportData = { connections };
+    if (opts.scope === 'full') {
+      data.combos = this.listCombos();
+      data.endpoints = this.listEndpoints();
+      data.budgets = this.listBudgets();
+      const channels = this.getSetting<PortableAlertChannelEntry[]>('alert_channels');
+      if (Array.isArray(channels)) {
+        data.alertChannels = channels;
+      }
+    }
+
+    const exportedAt = Date.now();
+    const pass = opts.passphrase?.trim();
+    const encrypted = Boolean(pass && pass.length > 0);
+    return {
+      format: 'omni-redrouter-export',
+      schemaVersion: 1,
+      scope: opts.scope,
+      encrypted,
+      exportedAt,
+      appVersion: opts.appVersion ?? '0.1.0',
+      payload: encrypted ? encryptWithPassphrase(data, pass!) : data,
+    };
+  }
+
+  inspectBackupFormat(raw: string | Record<string, unknown>): {
+    needsPassphrase: boolean;
+    sourceFormat: ParsedBackupBundle['sourceFormat'];
+    scope?: ExportScope;
+    exportedAt?: number;
+  } {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('v1:')) {
+        return { needsPassphrase: false, sourceFormat: 'legacy-master-key', scope: 'full' };
+      }
+      if (trimmed.startsWith('omni-p1:')) {
+        return { needsPassphrase: true, sourceFormat: 'portable-encrypted' };
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        throw new Error('Unrecognized backup format. Expected an Omni-RedRouter .enc or .json export file.');
+      }
+      return this.inspectBackupFormat(parsed);
+    }
+
+    if (raw && raw.format === 'omni-redrouter-export') {
+      const encrypted = raw.encrypted === true || typeof raw.payload === 'string';
+      const scope = raw.scope === 'full' ? 'full' : 'accounts';
+      return {
+        needsPassphrase: encrypted,
+        sourceFormat: encrypted ? 'portable-encrypted' : 'portable-json',
+        scope,
+        exportedAt: typeof raw.exportedAt === 'number' ? raw.exportedAt : undefined,
+      };
+    }
+
+    if (raw && Array.isArray(raw.connections)) {
+      const hasFull = Array.isArray(raw.combos) || Array.isArray(raw.endpoints) || Array.isArray(raw.budgets);
+      return {
+        needsPassphrase: false,
+        sourceFormat: 'portable-json',
+        scope: hasFull ? 'full' : 'accounts',
+        exportedAt: typeof raw.exportedAt === 'number' ? raw.exportedAt : undefined,
+      };
+    }
+
+    throw new Error('Unrecognized backup format. Expected an Omni-RedRouter export bundle.');
+  }
+
+  parseBackupBundle(raw: string | Record<string, unknown>, passphrase?: string): ParsedBackupBundle {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('v1:')) {
+        try {
+          const decoded = decryptJson<{
+            exportedAt?: number;
+            connections?: PortableConnectionEntry[];
+            combos?: ComboRecord[];
+            endpoints?: EndpointRecord[];
+            budgets?: BudgetRecord[];
+          }>(trimmed, this.masterKey);
+          return {
+            sourceFormat: 'legacy-master-key',
+            scope: 'full',
+            exportedAt: Number(decoded.exportedAt ?? Date.now()),
+            data: {
+              connections: this.normalizePortableConnections(decoded.connections ?? []),
+              combos: Array.isArray(decoded.combos) ? decoded.combos : [],
+              endpoints: Array.isArray(decoded.endpoints) ? decoded.endpoints : [],
+              budgets: Array.isArray(decoded.budgets) ? decoded.budgets : [],
+            },
+          };
+        } catch {
+          throw new Error(
+            'Could not decrypt legacy backup with this instance master key. Legacy .enc backups only work on the original machine; use a passphrase-encrypted portable export to move between installs.'
+          );
+        }
+      }
+      if (trimmed.startsWith('omni-p1:')) {
+        const decoded = decryptWithPassphrase<PortableExportData>(trimmed, passphrase ?? '');
+        const hasFull = Array.isArray(decoded.combos) || Array.isArray(decoded.endpoints) || Array.isArray(decoded.budgets);
+        return {
+          sourceFormat: 'portable-encrypted',
+          scope: hasFull ? 'full' : 'accounts',
+          exportedAt: Date.now(),
+          data: {
+            connections: this.normalizePortableConnections(decoded.connections ?? []),
+            combos: Array.isArray(decoded.combos) ? decoded.combos : undefined,
+            endpoints: Array.isArray(decoded.endpoints) ? decoded.endpoints : undefined,
+            budgets: Array.isArray(decoded.budgets) ? decoded.budgets : undefined,
+            alertChannels: Array.isArray(decoded.alertChannels) ? decoded.alertChannels : undefined,
+          },
+        };
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        throw new Error('Invalid backup content: expected valid JSON or encrypted bundle text.');
+      }
+      return this.parseBackupBundle(parsed, passphrase);
+    }
+
+    if (raw && raw.format === 'omni-redrouter-export') {
+      const scope: ExportScope = raw.scope === 'full' ? 'full' : 'accounts';
+      const exportedAt = typeof raw.exportedAt === 'number' ? raw.exportedAt : Date.now();
+      const appVersion = typeof raw.appVersion === 'string' ? raw.appVersion : undefined;
+      const encrypted = raw.encrypted === true || typeof raw.payload === 'string';
+      const decoded = encrypted
+        ? decryptWithPassphrase<PortableExportData>(String(raw.payload ?? ''), passphrase ?? '')
+        : ((raw.payload ?? {}) as PortableExportData);
+      return {
+        sourceFormat: encrypted ? 'portable-encrypted' : 'portable-json',
+        scope,
+        exportedAt,
+        appVersion,
+        data: {
+          connections: this.normalizePortableConnections(decoded.connections ?? []),
+          combos: Array.isArray(decoded.combos) ? decoded.combos : undefined,
+          endpoints: Array.isArray(decoded.endpoints) ? decoded.endpoints : undefined,
+          budgets: Array.isArray(decoded.budgets) ? decoded.budgets : undefined,
+          alertChannels: Array.isArray(decoded.alertChannels) ? decoded.alertChannels : undefined,
+        },
+      };
+    }
+
+    if (raw && Array.isArray(raw.connections)) {
+      const decoded = raw as unknown as PortableExportData & { exportedAt?: number; appVersion?: string };
+      const hasFull = Array.isArray(decoded.combos) || Array.isArray(decoded.endpoints) || Array.isArray(decoded.budgets);
+      return {
+        sourceFormat: 'portable-json',
+        scope: hasFull ? 'full' : 'accounts',
+        exportedAt: typeof decoded.exportedAt === 'number' ? decoded.exportedAt : Date.now(),
+        appVersion: typeof decoded.appVersion === 'string' ? decoded.appVersion : undefined,
+        data: {
+          connections: this.normalizePortableConnections(decoded.connections ?? []),
+          combos: Array.isArray(decoded.combos) ? decoded.combos : undefined,
+          endpoints: Array.isArray(decoded.endpoints) ? decoded.endpoints : undefined,
+          budgets: Array.isArray(decoded.budgets) ? decoded.budgets : undefined,
+          alertChannels: Array.isArray(decoded.alertChannels) ? decoded.alertChannels : undefined,
+        },
+      };
+    }
+
+    throw new Error('Unrecognized backup format.');
+  }
+
+  private normalizePortableConnections(rawList: unknown[]): PortableConnectionEntry[] {
+    const out: PortableConnectionEntry[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const providerId = typeof rec.providerId === 'string' ? rec.providerId.trim() : '';
+      const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+      if (!providerId || !label) continue;
+      const credential =
+        rec.credential && typeof rec.credential === 'object' && !Array.isArray(rec.credential)
+          ? (rec.credential as Record<string, unknown>)
+          : {};
+      const settings =
+        rec.settings && typeof rec.settings === 'object' && !Array.isArray(rec.settings)
+          ? (rec.settings as Record<string, unknown>)
+          : {};
+      out.push({
+        id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `conn_${crypto.randomBytes(6).toString('hex')}`,
+        providerId,
+        label,
+        priority: typeof rec.priority === 'number' && Number.isFinite(rec.priority) ? rec.priority : 100,
+        enabled: rec.enabled !== false,
+        credential,
+        settings,
+      });
+    }
+    return out;
+  }
+
+  private findMatchingConnection(
+    entry: PortableConnectionEntry,
+    existing: ConnectionRecord[]
+  ): ConnectionRecord | undefined {
+    const byId = existing.find((c) => c.id === entry.id);
+    if (byId) return byId;
+    const key = `${entry.providerId}::${entry.label.toLowerCase()}`;
+    return existing.find((c) => `${c.providerId}::${c.label.toLowerCase()}` === key);
+  }
+
+  previewImportBundle(parsed: ParsedBackupBundle): ImportPreview {
+    const existingConns = this.listConnections();
+    const existingCombos = this.listCombos();
+    const existingEndpoints = this.listEndpoints();
+    const existingBudgets = this.listBudgets();
+    const existingAlerts = this.getSetting<PortableAlertChannelEntry[]>('alert_channels') ?? [];
+
+    const byProviderMap = new Map<string, { providerId: string; count: number; conflictCount: number }>();
+    const accountItems: ImportPreview['accounts']['items'] = [];
+    let accountConflicts = 0;
+
+    for (const c of parsed.data.connections) {
+      const conflict = Boolean(this.findMatchingConnection(c, existingConns));
+      if (conflict) accountConflicts += 1;
+      accountItems.push({
+        id: c.id,
+        providerId: c.providerId,
+        label: c.label,
+        enabled: c.enabled,
+        conflict,
+      });
+      const grp = byProviderMap.get(c.providerId) ?? { providerId: c.providerId, count: 0, conflictCount: 0 };
+      grp.count += 1;
+      if (conflict) grp.conflictCount += 1;
+      byProviderMap.set(c.providerId, grp);
+    }
+
+    const combos = parsed.data.combos ?? [];
+    const comboConflicts = combos.filter((c) => existingCombos.some((e) => e.id === c.id || e.name === c.name)).length;
+
+    const endpoints = parsed.data.endpoints ?? [];
+    const endpointConflicts = endpoints.filter((ep) => existingEndpoints.some((e) => e.id === ep.id || e.slug === ep.slug)).length;
+
+    const budgets = parsed.data.budgets ?? [];
+    const budgetConflicts = budgets.filter((b) =>
+      existingBudgets.some((e) => e.id === b.id || (e.scopeKind === b.scopeKind && e.scopeId === b.scopeId))
+    ).length;
+
+    const alertChannels = parsed.data.alertChannels ?? [];
+    const alertConflicts = alertChannels.filter((a) => existingAlerts.some((e) => e.id === a.id || e.url === a.url)).length;
+
+    return {
+      sourceFormat: parsed.sourceFormat,
+      scope: parsed.scope,
+      exportedAt: parsed.exportedAt,
+      appVersion: parsed.appVersion,
+      accounts: {
+        total: accountItems.length,
+        newCount: accountItems.length - accountConflicts,
+        conflictCount: accountConflicts,
+        byProvider: Array.from(byProviderMap.values()).sort((a, b) => b.count - a.count),
+        items: accountItems,
+      },
+      combos: {
+        total: combos.length,
+        newCount: combos.length - comboConflicts,
+        conflictCount: comboConflicts,
+      },
+      endpoints: {
+        total: endpoints.length,
+        newCount: endpoints.length - endpointConflicts,
+        conflictCount: endpointConflicts,
+      },
+      budgets: {
+        total: budgets.length,
+        newCount: budgets.length - budgetConflicts,
+        conflictCount: budgetConflicts,
+      },
+      alertChannels: {
+        total: alertChannels.length,
+        newCount: alertChannels.length - alertConflicts,
+        conflictCount: alertConflicts,
+      },
+    };
+  }
+
+  importBackupData(parsed: ParsedBackupBundle, mode: ImportConflictMode): ImportResult {
+    const result: ImportResult = {
+      mode,
+      scope: parsed.scope,
+      accounts: { imported: 0, updated: 0, skipped: 0 },
+      combos: { imported: 0, updated: 0, skipped: 0 },
+      endpoints: { imported: 0, updated: 0, skipped: 0 },
+      budgets: { imported: 0, updated: 0, skipped: 0 },
+      alertChannels: { imported: 0, updated: 0, skipped: 0 },
+    };
+
+    this.db.sqlite.exec('BEGIN');
+    try {
+      // 1. Connections / Accounts
+      if (mode === 'replace') {
+        this.db.sqlite.prepare('DELETE FROM connections').run();
+      }
+      const existingConns = this.listConnections();
+      for (const entry of parsed.data.connections) {
+        const match = mode === 'replace' ? undefined : this.findMatchingConnection(entry, existingConns);
+        if (match) {
+          if (mode === 'skip') {
+            result.accounts.skipped += 1;
+            continue;
+          }
+          this.updateConnection(match.id, {
+            label: entry.label,
+            priority: entry.priority,
+            enabled: entry.enabled,
+            credential: entry.credential,
+            settings: entry.settings,
+          });
+          result.accounts.updated += 1;
+        } else {
+          const created = this.createConnection({
+            id: entry.id,
+            providerId: entry.providerId,
+            label: entry.label,
+            priority: entry.priority,
+            enabled: entry.enabled,
+            credential: entry.credential,
+            settings: entry.settings,
+          });
+          existingConns.push(created);
+          result.accounts.imported += 1;
+        }
+      }
+
+      // 2. Full-scope sections (combos, endpoints, budgets, alert channels)
+      if (parsed.scope === 'full') {
+        if (parsed.data.combos) {
+          if (mode === 'replace') {
+            this.db.sqlite.prepare('DELETE FROM combos').run();
+          }
+          for (const c of parsed.data.combos) {
+            const match = mode === 'replace' ? null : this.getComboByName(c.id) ?? this.getComboByName(c.name);
+            if (match) {
+              if (mode === 'skip') {
+                result.combos.skipped += 1;
+                continue;
+              }
+              this.upsertCombo({
+                id: match.id,
+                name: c.name,
+                description: c.description,
+                strategy: c.strategy,
+                stickySession: c.stickySession,
+                continuationMode: c.continuationMode,
+                steps: c.steps,
+                enabled: c.enabled,
+              });
+              result.combos.updated += 1;
+            } else {
+              this.upsertCombo({
+                id: c.id,
+                name: c.name,
+                description: c.description,
+                strategy: c.strategy,
+                stickySession: c.stickySession,
+                continuationMode: c.continuationMode,
+                steps: c.steps,
+                enabled: c.enabled,
+              });
+              result.combos.imported += 1;
+            }
+          }
+        }
+
+        if (parsed.data.endpoints) {
+          if (mode === 'replace') {
+            this.db.sqlite.prepare("DELETE FROM endpoints WHERE slug != 'default'").run();
+          }
+          for (const ep of parsed.data.endpoints) {
+            const match = mode === 'replace' ? (ep.slug === 'default' ? this.getEndpointBySlug('default') : null) : this.getEndpointBySlug(ep.id) ?? this.getEndpointBySlug(ep.slug);
+            if (match) {
+              if (mode === 'skip') {
+                result.endpoints.skipped += 1;
+                continue;
+              }
+              this.upsertEndpoint({
+                id: match.id,
+                slug: ep.slug,
+                name: ep.name,
+                defaultModel: ep.defaultModel,
+                surfaces: ep.surfaces,
+                allowedModels: ep.allowedModels,
+                aliases: ep.aliases,
+                middleware: ep.middleware,
+                continuationMode: ep.continuationMode,
+                enabled: ep.enabled,
+              });
+              result.endpoints.updated += 1;
+            } else {
+              this.upsertEndpoint({
+                id: ep.id,
+                slug: ep.slug,
+                name: ep.name,
+                defaultModel: ep.defaultModel,
+                surfaces: ep.surfaces,
+                allowedModels: ep.allowedModels,
+                aliases: ep.aliases,
+                middleware: ep.middleware,
+                continuationMode: ep.continuationMode,
+                enabled: ep.enabled,
+              });
+              result.endpoints.imported += 1;
+            }
+          }
+        }
+
+        if (parsed.data.budgets) {
+          if (mode === 'replace') {
+            this.db.sqlite.prepare('DELETE FROM budgets').run();
+          }
+          const existingBudgets = this.listBudgets();
+          for (const b of parsed.data.budgets) {
+            const match =
+              mode === 'replace'
+                ? undefined
+                : existingBudgets.find((e) => e.id === b.id || (e.scopeKind === b.scopeKind && e.scopeId === b.scopeId));
+            if (match) {
+              if (mode === 'skip') {
+                result.budgets.skipped += 1;
+                continue;
+              }
+              this.upsertBudget({
+                id: match.id,
+                scopeKind: b.scopeKind,
+                scopeId: b.scopeId,
+                mode: b.mode,
+                drainAt: b.drainAt,
+                windows: b.windows,
+                enabled: b.enabled,
+              });
+              result.budgets.updated += 1;
+            } else {
+              const created = this.upsertBudget({
+                id: b.id,
+                scopeKind: b.scopeKind,
+                scopeId: b.scopeId,
+                mode: b.mode,
+                drainAt: b.drainAt,
+                windows: b.windows,
+                enabled: b.enabled,
+              });
+              existingBudgets.push(created);
+              result.budgets.imported += 1;
+            }
+          }
+        }
+
+        if (parsed.data.alertChannels) {
+          const existingAlerts = mode === 'replace' ? [] : [...(this.getSetting<PortableAlertChannelEntry[]>('alert_channels') ?? [])];
+          for (const ch of parsed.data.alertChannels) {
+            const idx = existingAlerts.findIndex((e) => e.id === ch.id || e.url === ch.url);
+            if (idx >= 0) {
+              if (mode === 'skip') {
+                result.alertChannels.skipped += 1;
+                continue;
+              }
+              existingAlerts[idx] = ch;
+              result.alertChannels.updated += 1;
+            } else {
+              existingAlerts.push(ch);
+              result.alertChannels.imported += 1;
+            }
+          }
+          this.setSetting('alert_channels', existingAlerts);
+        }
+      }
+
+      this.db.sqlite.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.sqlite.exec('ROLLBACK');
+      throw err;
+    }
   }
 }

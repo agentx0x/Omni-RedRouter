@@ -48,6 +48,20 @@ export type LiveEvent =
       providerId: string;
       status: 'loaded' | 'error';
       message?: string;
+    }
+  | {
+      type: 'update.available';
+      ts: number;
+      latestRef: string;
+      latestVersion: string;
+      channel: 'release' | 'commits';
+      aheadBy: number;
+    }
+  | {
+      type: 'update.progress';
+      ts: number;
+      phase: string;
+      error?: string | null;
     };
 
 export type EventListener = (event: LiveEvent) => void;

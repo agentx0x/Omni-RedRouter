@@ -26,7 +26,30 @@ export class OmniDatabase {
     this.sqlite.exec(SCHEMA_SQL);
   }
 
+  backupToFile(destPath: string): void {
+    if (this.dbPath === ':memory:') {
+      throw new Error('Cannot create file backup for in-memory database');
+    }
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    if (fs.existsSync(destPath)) {
+      fs.unlinkSync(destPath);
+    }
+    const escaped = destPath.replace(/'/g, "''");
+    this.sqlite.exec(`VACUUM INTO '${escaped}'`);
+  }
+
+  checkpointWal(): void {
+    if (this.dbPath !== ':memory:') {
+      try {
+        this.sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Ignore if already closed or not in WAL mode
+      }
+    }
+  }
+
   close(): void {
+    this.checkpointWal();
     this.sqlite.close();
   }
 }

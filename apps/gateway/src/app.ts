@@ -317,7 +317,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     const mem = process.memoryUsage();
     return c.json({
       status: 'ok',
-      version: '0.1.0',
+      version: runtime.version,
+      startedAt: runtime.startedAt,
       uptimeSec: Math.floor((Date.now() - runtime.startedAt) / 1000),
       memoryRssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
       heapUsedMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
@@ -880,10 +881,156 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   });
   app.delete('/api/admin/users/:id', (c) => c.json({ ok: runtime.repos.deleteUser(c.req.param('id')) }));
 
-  // --- Cache Stats & Encrypted Backup ---
+  // --- Cache Stats & Portable Backup / Export / Import ---
   app.get('/api/admin/cache', (c) => c.json(runtime.cache.getStats()));
   app.get('/api/admin/backup/export', (c) => {
     return c.json({ encryptedBundle: runtime.repos.exportBackupBundle(), exportedAt: Date.now() });
+  });
+
+  const PortableExportSchema = z.object({
+    scope: z.enum(['accounts', 'full']).default('accounts'),
+    passphrase: z.string().optional(),
+    unencrypted: z.boolean().optional(),
+    connectionIds: z.array(z.string().min(1)).optional(),
+  });
+
+  app.post('/api/admin/backup/export', async (c) => {
+    const parsed = PortableExportSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    const { scope, passphrase, unencrypted, connectionIds } = parsed.data;
+    const cleanPass = passphrase?.trim() ?? '';
+    if (!unencrypted && cleanPass.length < 4) {
+      return c.json({ error: 'Enter a passphrase (at least 4 characters) or explicitly choose unencrypted JSON.' }, 400);
+    }
+
+    const envelope = runtime.repos.exportPortableBundle({
+      scope,
+      passphrase: unencrypted ? undefined : cleanPass,
+      connectionIds,
+      appVersion: runtime.version,
+    });
+    const dateTag = new Date(envelope.exportedAt).toISOString().slice(0, 10);
+    const ext = envelope.encrypted ? 'enc' : 'json';
+    const prefix = scope === 'accounts' ? 'omni-accounts' : 'omni-backup';
+    const filename = `${prefix}-${dateTag}.${ext}`;
+
+    const allConns = runtime.repos.listConnections();
+    const exportedConnsCount =
+      connectionIds && connectionIds.length > 0 ? allConns.filter((x) => connectionIds.includes(x.id)).length : allConns.length;
+
+    return c.json({
+      envelope,
+      filename,
+      exportedAt: envelope.exportedAt,
+      encrypted: envelope.encrypted,
+      counts: {
+        accounts: exportedConnsCount,
+        combos: scope === 'full' ? runtime.repos.listCombos().length : 0,
+        endpoints: scope === 'full' ? runtime.repos.listEndpoints().length : 0,
+        budgets: scope === 'full' ? runtime.repos.listBudgets().length : 0,
+      },
+    });
+  });
+
+  const BackupPreviewSchema = z.object({
+    bundle: z.union([z.string().min(1), z.record(z.unknown())]),
+    passphrase: z.string().optional(),
+  });
+
+  app.post('/api/admin/backup/preview', async (c) => {
+    const parsed = BackupPreviewSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: 'Provide a valid backup file or bundle text.' }, 400);
+    }
+    try {
+      const info = runtime.repos.inspectBackupFormat(parsed.data.bundle);
+      const cleanPass = parsed.data.passphrase?.trim() ?? '';
+      if (info.needsPassphrase && !cleanPass) {
+        return c.json({
+          needsPassphrase: true,
+          sourceFormat: info.sourceFormat,
+          scope: info.scope,
+          exportedAt: info.exportedAt,
+        });
+      }
+      const bundle = runtime.repos.parseBackupBundle(parsed.data.bundle, cleanPass);
+      const preview = runtime.repos.previewImportBundle(bundle);
+      return c.json({ needsPassphrase: false, preview });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Could not inspect backup bundle' }, 400);
+    }
+  });
+
+  const BackupImportSchema = z.object({
+    bundle: z.union([z.string().min(1), z.record(z.unknown())]),
+    passphrase: z.string().optional(),
+    mode: z.enum(['skip', 'overwrite', 'replace']).default('skip'),
+  });
+
+  app.post('/api/admin/backup/import', async (c) => {
+    const parsed = BackupImportSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    try {
+      const bundle = runtime.repos.parseBackupBundle(parsed.data.bundle, parsed.data.passphrase?.trim());
+      const result = runtime.repos.importBackupData(bundle, parsed.data.mode);
+      runtime.syncBudgetsFromDb();
+      runtime.hydrateBudgetUsageFromDb();
+      runtime.syncAlertsFromDb();
+      return c.json({ ok: true, result });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Failed to import backup' }, 400);
+    }
+  });
+
+  // --- Self-Update Notifier & 1-Click Safe Updater ---
+  app.get('/api/admin/update/status', (c) => {
+    return c.json(runtime.updater.getStatus());
+  });
+
+  app.post('/api/admin/update/check', async (c) => {
+    const check = await runtime.updater.checkForUpdates({ force: true });
+    return c.json({ ...runtime.updater.getStatus(), check });
+  });
+
+  const UpdateSettingsSchema = z.object({
+    autoCheckEnabled: z.boolean(),
+  });
+
+  app.post('/api/admin/update/settings', async (c) => {
+    const parsed = UpdateSettingsSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid settings payload' }, 400);
+    runtime.updater.setAutoCheckEnabled(parsed.data.autoCheckEnabled);
+    return c.json({ ok: true, autoCheckEnabled: runtime.updater.isAutoCheckEnabled() });
+  });
+
+  const UpdateDismissSchema = z.object({
+    ref: z.string().min(1).max(120),
+  });
+
+  app.post('/api/admin/update/dismiss', async (c) => {
+    const parsed = UpdateDismissSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Missing release ref to dismiss' }, 400);
+    runtime.updater.dismissUpdate(parsed.data.ref);
+    return c.json({ ok: true });
+  });
+
+  const UpdateApplySchema = z.object({
+    autoStash: z.boolean().optional(),
+  });
+
+  app.post('/api/admin/update/apply', async (c) => {
+    const parsed = UpdateApplySchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid update options' }, 400);
+    const res = runtime.updater.startApplyUpdate({ autoStash: parsed.data.autoStash === true });
+    if (!res.started) {
+      const code = res.error?.includes('already in progress') ? 409 : 400;
+      return c.json({ ok: false, error: res.error, job: res.job }, code);
+    }
+    return c.json({ ok: true, job: res.job }, 202);
   });
 
   // --- Built-in MCP Server Bridge (JSON-RPC 2.0) ---
@@ -897,7 +1044,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
         id,
         result: {
           protocolVersion: '2024-11-05',
-          serverInfo: { name: 'omni-redrouter-mcp', version: '0.1.0' },
+          serverInfo: { name: 'omni-redrouter-mcp', version: runtime.version },
           capabilities: { tools: {} },
         },
       });

@@ -12,6 +12,8 @@ import {
 } from '@omni/core';
 import { OmniDatabase, OmniRepositories, loadOrCreateMasterKey, type BudgetRecord } from '@omni/db';
 import { registerBuiltinProviders } from '@omni/providers-builtin';
+import { UpdateService, type ExecCommandFn, type InstallMode } from './updater.ts';
+import { getAppVersion } from './version.ts';
 
 export interface RuntimeOptions {
   dataDir?: string;
@@ -20,6 +22,11 @@ export interface RuntimeOptions {
   masterKeyEnv?: string;
   fetchImpl?: typeof globalThis.fetch;
   watchPlugins?: boolean;
+  repoRoot?: string;
+  updateRepo?: string;
+  updateExecImpl?: ExecCommandFn;
+  installModeOverride?: InstallMode;
+  enableAutoUpdatePolling?: boolean;
 }
 
 export class OmniRuntime {
@@ -33,13 +40,18 @@ export class OmniRuntime {
   public readonly notifier: AlertNotifier;
   public readonly cache: ResponseCache;
   public readonly sessionSecret: Buffer;
+  public readonly dataDir: string;
   public readonly pluginsDir: string;
   public readonly startedAt: number;
+  public readonly version: string;
   public readonly fetchImpl: typeof globalThis.fetch;
+  public readonly updater: UpdateService;
 
   constructor(opts: RuntimeOptions = {}) {
     this.startedAt = Date.now();
+    this.version = getAppVersion(opts.repoRoot);
     const dataDir = opts.dataDir ?? process.env.DATA_DIR ?? path.resolve(process.cwd(), 'data');
+    this.dataDir = dataDir;
     const dbPath = opts.dbPath ?? (dataDir === ':memory:' ? ':memory:' : path.join(dataDir, 'omni.sqlite'));
     const keyPath = dbPath === ':memory:' ? undefined : path.join(dataDir, 'master.key');
     const masterKey = loadOrCreateMasterKey(opts.masterKeyEnv ?? process.env.OMNI_MASTER_KEY, keyPath);
@@ -56,6 +68,17 @@ export class OmniRuntime {
     this.sessionSecret = masterKey;
     this.pluginsDir = opts.pluginsDir ?? process.env.PLUGINS_DIR ?? path.resolve(process.cwd(), 'plugins');
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+    this.updater = new UpdateService({
+      db: this.db,
+      repos: this.repos,
+      eventBus: this.eventBus,
+      dataDir: this.dataDir,
+      repoRoot: opts.repoRoot,
+      repoSlug: opts.updateRepo,
+      fetchImpl: this.fetchImpl,
+      execImpl: opts.updateExecImpl,
+      installModeOverride: opts.installModeOverride,
+    });
 
     registerBuiltinProviders(this.registry);
     this.ensureDefaults();
@@ -66,6 +89,10 @@ export class OmniRuntime {
     if (opts.watchPlugins !== false) {
       void this.registry.loadDirectory(this.pluginsDir);
       this.registry.watchDirectory(this.pluginsDir);
+    }
+
+    if (opts.enableAutoUpdatePolling === true) {
+      this.updater.startBackgroundPolling();
     }
   }
 
@@ -195,6 +222,7 @@ export class OmniRuntime {
   }
 
   close(): void {
+    this.updater.stopBackgroundPolling();
     this.registry.close();
     this.db.close();
   }

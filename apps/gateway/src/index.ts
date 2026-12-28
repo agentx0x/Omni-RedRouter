@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
@@ -9,7 +10,7 @@ const port = Number(process.env.PORT ?? 20128);
 const hostname = process.env.HOSTNAME ?? '127.0.0.1';
 const requireApiKey = process.env.REQUIRE_API_KEY === 'true' || (hostname !== '127.0.0.1' && hostname !== 'localhost');
 
-const runtime = new OmniRuntime();
+const runtime = new OmniRuntime({ enableAutoUpdatePolling: true });
 const dashboardDistDir = path.resolve(__dirname, '../../dashboard/dist');
 const app = createGatewayApp(runtime, { dashboardDistDir, requireApiKey });
 
@@ -19,14 +20,58 @@ const pruneTimer = setInterval(() => {
 }, 6 * 3600_000);
 pruneTimer.unref();
 
-serve({ fetch: app.fetch, port, hostname }, (info) => {
+const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   const memMb = Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10;
-  console.log(`\n  ◉ Omni-RedRouter v0.1.0`);
+  console.log(`\n  ◉ Omni-RedRouter v${runtime.version}`);
   console.log(`  ├─ Dashboard : http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${info.port}`);
   console.log(`  ├─ OpenAI API: http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${info.port}/v1`);
   console.log(`  ├─ Claude API: http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${info.port}/v1/messages`);
   console.log(`  ├─ Providers : ${runtime.registry.list().length} loaded (WorkBuddy + Inferway + 9Router pack)`);
   console.log(`  └─ Memory RSS: ${memMb} MB\n`);
+});
+
+function scheduleSelfRestart(): void {
+  const isSupervised = Boolean(process.env.PM2_HOME || process.env.INVOCATION_ID || process.env.OMNI_SUPERVISED === 'true');
+  const finishExit = () => {
+    runtime.close();
+    if (!isSupervised) {
+      const args = [...process.execArgv, ...process.argv.slice(1)];
+      const helperScript = `
+        const { spawn } = require('node:child_process');
+        setTimeout(() => {
+          const child = spawn(process.argv[1], JSON.parse(process.argv[2]), {
+            cwd: process.argv[3],
+            env: process.env,
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          child.unref();
+        }, 900);
+      `;
+      const handoff = spawn(process.execPath, ['-e', helperScript, process.execPath, JSON.stringify(args), process.cwd()], {
+        cwd: process.cwd(),
+        env: process.env,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      handoff.unref();
+    }
+    process.exit(0);
+  };
+
+  try {
+    server.close(() => finishExit());
+    setTimeout(finishExit, 2000).unref();
+  } catch {
+    finishExit();
+  }
+}
+
+runtime.updater.setRestartHandler(() => {
+  console.log('\n  ↻ Omni-RedRouter update applied — restarting gateway safely...\n');
+  scheduleSelfRestart();
 });
 
 process.on('SIGINT', () => {

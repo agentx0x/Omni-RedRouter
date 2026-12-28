@@ -8,6 +8,7 @@ import {
   ChevronDown,
   Code2,
   Cpu,
+  Download,
   Gauge,
   GitBranch,
   KeyRound,
@@ -25,6 +26,7 @@ import {
   ShieldAlert,
   Terminal,
   Trash2,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -46,6 +48,8 @@ import { ConnectedAccountCard } from './components/ConnectedAccountCard';
 import { EndpointsView, type ApiKeyItem, type EndpointItem } from './components/EndpointsView';
 import { BudgetsView } from './components/BudgetsView';
 import { ThemeToggle, useTheme } from './components/ThemeToggle';
+import { UpdateBeacon } from './components/UpdateBeacon';
+import { PortabilityPanel } from './components/PortabilityPanel';
 
 type NavTab = 'overview' | 'providers' | 'combos' | 'endpoints' | 'budgets' | 'translator' | 'playground' | 'settings';
 
@@ -719,6 +723,8 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Global Bottom-Right Animated Update Notification Widget */}
+      <UpdateBeacon />
     </div>
   );
 }
@@ -738,6 +744,7 @@ function ProvidersView({
   const [groupAccounts, setGroupAccounts] = useState(false);
   const [testAllTick, setTestAllTick] = useState(0);
   const [addingProvider, setAddingProvider] = useState<ProviderItem | null>(null);
+  const [portabilityModal, setPortabilityModal] = useState<'export' | 'import' | null>(null);
   const [yamlModal, setYamlModal] = useState(false);
   const [yamlText, setYamlText] = useState(
     `id: my-custom-ai\nname: My Custom AI\nextends: openai-compatible\nbaseUrl: https://api.example.com/v1\nwebsite: https://example.com\ntier: cheap\nmodels:\n  - id: my-model-1\n    contextWindow: 128000`
@@ -883,7 +890,23 @@ function ProvidersView({
               </button>
             )}
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setPortabilityModal('import')}
+              className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-700"
+            >
+              <Upload className="h-3.5 w-3.5" /> Import Accounts
+            </button>
+            {connections.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setPortabilityModal('export')}
+                className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-700"
+              >
+                <Download className="h-3.5 w-3.5" /> Export Accounts
+              </button>
+            )}
             <button
               type="button"
               onClick={async () => {
@@ -1184,6 +1207,45 @@ function ProvidersView({
           </div>
         </div>
       )}
+
+      {/* Portable Account Export / Import Modal */}
+      {portabilityModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setPortabilityModal(null)}
+        >
+          <div
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900 p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-100">Export and import accounts</h3>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Save connected accounts into a portable file and restore them anytime without retyping credentials.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPortabilityModal(null)}
+                aria-label="Close modal"
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <PortabilityPanel
+              key={portabilityModal}
+              initialTab={portabilityModal}
+              initialScope="accounts"
+              allowFullScope={false}
+              onImported={() => onRefresh()}
+            />
+          </div>
+        </div>
+      )}
+      {/* Global Bottom-Right Animated Update Notification Widget */}
+      <UpdateBeacon />
     </div>
   );
 }
@@ -1495,6 +1557,8 @@ function CombosView({
           )}
         </div>
       </div>
+      {/* Global Bottom-Right Animated Update Notification Widget */}
+      <UpdateBeacon />
     </div>
   );
 }

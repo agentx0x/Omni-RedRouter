@@ -48,6 +48,45 @@ export function decryptJson<T = Record<string, unknown>>(payload: string, master
   return JSON.parse(plain) as T;
 }
 
+export function encryptWithPassphrase(data: unknown, passphrase: string): string {
+  const clean = passphrase.trim();
+  if (clean.length < 4) {
+    throw new Error('Passphrase must be at least 4 characters');
+  }
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(clean, salt, 32, { N: 16384, r: 8, p: 1 });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plain = Buffer.from(JSON.stringify(data), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `omni-p1:${salt.toString('hex')}:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+export function decryptWithPassphrase<T = Record<string, unknown>>(payload: string, passphrase: string): T {
+  const parts = payload.trim().split(':');
+  if (parts.length !== 5 || parts[0] !== 'omni-p1') {
+    throw new Error('Invalid portable encrypted payload format');
+  }
+  const clean = passphrase.trim();
+  if (!clean) {
+    throw new Error('Passphrase is required to decrypt this backup');
+  }
+  const salt = Buffer.from(parts[1]!, 'hex');
+  const iv = Buffer.from(parts[2]!, 'hex');
+  const tag = Buffer.from(parts[3]!, 'hex');
+  const encrypted = Buffer.from(parts[4]!, 'hex');
+  const key = crypto.scryptSync(clean, salt, 32, { N: 16384, r: 8, p: 1 });
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+    return JSON.parse(plain) as T;
+  } catch {
+    throw new Error('Invalid passphrase or corrupted export file');
+  }
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
