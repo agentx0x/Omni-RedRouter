@@ -46,6 +46,13 @@ Create dedicated **OpenAI**, **Anthropic**, or **Dual** endpoints with per-endpo
   <img src="./docs/screenshots/endpoints-keys.png" alt="Omni-RedRouter Endpoints and Keys Studio" width="100%" />
 </p>
 
+### Hard Token Limits & Auto-Failover Studio (`Token Limits`)
+Pick providers by name & emblem, select **specific model(s)** or **All Models**, and apply caps per **Each Account** (automatic failover across accounts, strict HTTP `429` hard stop once all accounts finish), **One Account**, **Shared Pool**, **API Key**, **Endpoint**, or **Global**. Includes quick presets, multi-window stacking (daily/weekly/monthly UTC, rolling 5h/1h, RPM, USD, concurrency), restart-safe SQLite counters, live **Auto-Failover Pool Order** strips, pause/reset controls, built-in provider default overrides, and a **Global Emergency Freeze** kill-switch.
+
+<p align="center">
+  <img src="./docs/screenshots/token-limits.png" alt="Omni-RedRouter Token Limits Studio" width="100%" />
+</p>
+
 ### Crisp Light Mode & System Theme Support
 Switch smoothly between **Light**, **Dark**, and **System** right from the top-right bar or `⌘K`.
 
@@ -59,13 +66,13 @@ Switch smoothly between **Light**, **Dark**, and **System** right from the top-r
 
 | Feature | What It Does |
 | --- | --- |
-| **🛡️ Hard Token Limits & Budget Engine** | Atomically reserves estimated tokens **before** dispatch and clamps `max_tokens` to remaining headroom so configured limits are never crossed. Supports rate (RPM/TPM), rolling (5h), calendar (daily/weekly/monthly UTC), USD, and concurrency caps. |
+| **🛡️ Hard Token Limits & Auto-Failover Guards** | Atomically reserves estimated tokens **before** dispatch and clamps `max_tokens` to remaining headroom so configured limits are **never crossed**. Supports per-account×model caps (`Each Account` auto-failover pools, `One Account`, `Shared Pool`, `API Key`, `Endpoint`, `Global`), auto-fails over to backup accounts when one finishes and hard-stops with HTTP `429` once every account exhausts, hydrates counters from SQLite across restarts, supports non-blocking Soft Warn draining, manual window resets, multi-window stacking (rate, rolling 5h/1h, calendar daily/weekly/monthly UTC, USD, concurrency), and a **Global Emergency Freeze** (`503`). |
 | **⚡ Seamless Multi-Account Failover (L0/L1/L2)** | Skips near-exhausted accounts (L0), retries transparently before the first byte (L1), and **continues interrupted streams mid-response on the next healthy account (L2)** with atomic tool-call buffering so your coding task never breaks. |
 | **🧩 3-Level Modular Provider SDK** | Add new providers with **10 lines of YAML** (Level 1), extend a base adapter (Level 2), or write a full TypeScript module (Level 3). Drop into `plugins/` and it hot-loads with an auto-generated dashboard form — zero restart needed. |
-| **🔌 100+ Built-In Providers** | Ships natively with **WorkBuddy / CodeBuddy** (`intl`/`cn`, `11140`/`11128` handling, billing quota sync), **Inferway AI** (dual OpenAI/Anthropic passthrough, `1.5M/day UTC` guard, `15`-concurrency cap), OpenAI, Anthropic, Gemini, Vertex, GLM, MiniMax, Kimi, Kiro, OpenCode Free, DeepSeek, Groq, OpenRouter, Ollama Local, and self-hosted vLLM/llama.cpp. |
-| **🌐 Universal API Surfaces** | Single local gateway serving **OpenAI Chat** (`/v1/chat/completions`), **Anthropic Messages** (`/v1/messages`, `count_tokens`), **OpenAI Responses** (`/v1/responses`), **Google Gemini** (`/v1beta/models/*`), plus custom per-endpoint URLs (`/e/{slug}/v1/...`). |
+| **🔌 107 Built-In Providers** | Ships natively with **WorkBuddy / CodeBuddy** (`intl`/`cn`, `11140`/`11128` handling, billing quota sync), **Inferway AI** (dual OpenAI/Anthropic passthrough, `1.5M/day UTC` guard, `15`-concurrency cap), OpenAI, Anthropic, Gemini, Vertex, GLM, MiniMax, Kimi, Kiro, OpenCode Free, DeepSeek, Groq, OpenRouter, Ollama Local, and self-hosted vLLM/llama.cpp — all with procedural emblems, direct website links, and live inline account health testing (`Test All`). |
+| **🌐 Universal API Surfaces** | Single local gateway serving **OpenAI Chat** (`/v1/chat/completions`), **Anthropic Messages** (`/v1/messages`, `count_tokens`), **OpenAI Responses** (`/v1/responses`), **Google Gemini** (`/v1beta/models/*`), plus custom per-endpoint URLs (`/e/{slug}/v1/...`) with per-endpoint surface toggles (`OpenAI`, `Anthropic`, `Dual`). |
 | **🗜️ Built-In Token Savers** | Lossless **RTK** tool-output compressor (strips ANSI noise & collapses duplicate logs), **Caveman** terse-output presets, **Ponytail** minimal-code presets, optional **Headroom** `/v1/compress` hook, and an LRU **Response Cache**. |
-| **🪶 Ultra-Lightweight Footprint** | Built on **Hono + Node.js 22+ built-in `node:sqlite`** (WAL mode, zero C++ build tools, zero Chromium in core). Runs in **~95 MB RAM** on a laptop, Raspberry Pi, or a \$4–\$6/mo VPS. |
+| **🪶 Ultra-Lightweight Footprint** | Built on **Hono + Node.js 22+ built-in `node:sqlite`** (WAL mode, zero C++ build tools, zero Chromium in core). Runs in **~85–120 MB RAM** on a laptop, Raspberry Pi, or a \$4–\$6/mo VPS. |
 | **🔭 Observability & Ops** | Live SSE request stream with Attempt Waterfall inspector, **Translator IR Workbench**, **Streaming Playground**, Prometheus `/metrics`, built-in **MCP Server Bridge** (`POST /mcp`), Discord/Telegram/HTTP webhook alerts, and AES-256-GCM encrypted credentials & backups. |
 
 ---
@@ -163,10 +170,15 @@ HOSTNAME=0.0.0.0 PORT=20128 REQUIRE_API_KEY=true pnpm start
    - **Tier 3:** `opencode/opencode-free-auto`
 4. Click **Save Combo**, then click **Simulate** (free dry-run) to verify which account will answer right now.
 
-### Step 3: Set Hard Token Limits
+### Step 3: Set Hard Token Limits & Per-Model Failover Guards
 1. Go to **Token Limits**.
-2. Choose an **Account** or **Global** scope and set a daily/rolling hard token cap.
-3. Omni-RedRouter reserves tokens before every request and seamlessly fails over to your next account before a limit is ever crossed.
+2. Pick a **Provider** (shown with its emblem and connected account count), or switch tabs to cap an **API Key**, **Endpoint**, or **Global** ceiling.
+3. Choose an **Account Scope**:
+   - **Each Account** *(default)* — applies the cap independently to every connected account so Account #1 automatically fails over to Account #2 when capped, and traffic stops cleanly with HTTP `429` once every account finishes.
+   - **One Account** — targets a single connected account by friendly label.
+   - **Shared Pool** — enforces one combined ceiling across all accounts.
+4. Select **All Models** or pick **Specific Model(s)** from the provider catalog (or type any custom model ID), then click a **Quick Preset** or expand **Advanced Controls** for Hard vs Soft mode, pre-drain %, UTC reset time, and stacked multi-window limits.
+5. Monitor live utilization and the **Auto-Failover Pool Order** strip (`ACTIVE → STANDBY → CAPPED`), pause/edit/reset any window counter on demand, override built-in provider defaults, or toggle **Emergency Freeze** to halt all traffic immediately (`503`).
 
 ### Step 4: Create a Custom Endpoint & API Key
 1. Go to **Endpoints & Keys**.
@@ -291,10 +303,10 @@ docker compose up -d --build
 ## 🧪 Testing & Verification
 
 ```bash
-# Strict TypeScript check across all 12 workspace packages
+# Strict TypeScript check across all 10 workspace packages
 pnpm typecheck
 
-# Run full unit, conformance, and E2E test suite
+# Run full unit, conformance, and E2E test suite (10 suites, 20 tests)
 pnpm test
 ```
 

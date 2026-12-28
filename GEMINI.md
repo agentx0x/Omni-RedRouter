@@ -67,29 +67,30 @@ docs/                 # Technical design guide (DESIGN.md), plans, screenshots
 
 ## 6. Current Baseline (`v0.1.0` — `main`)
 
-> Last updated: 2026-12-29 · Baseline commit: `f4b9f9f`
+> Last updated: 2026-12-29 · Baseline commit: `119b500`
 
 - **Build & Test Health**:
   - `pnpm typecheck`: passing across all 10 workspaces (`apps/*`, `packages/*`, `providers/*`).
-  - `pnpm test`: 10/10 Vitest suites passing (17 tests covering SDK, DB, core routing/budgets, surfaces, middleware, WorkBuddy, Inferway, builtin catalog, and gateway E2E).
-  - Runtime footprint: ~95–120 MB RSS on Node.js 22.5+ with native `node:sqlite` WAL mode.
+  - `pnpm test`: 10/10 Vitest suites passing (20 tests covering SDK, DB, core routing/budgets/per-account model failover/429 hard stops/hydration/resets, surfaces, middleware, WorkBuddy, Inferway, builtin catalog, and gateway E2E).
+  - Runtime footprint: ~85–120 MB RSS on Node.js 22.5+ with native `node:sqlite` WAL mode.
 - **Gateway & Core Capabilities**:
   - Universal API surfaces: OpenAI Chat (`/v1/chat/completions`, `/v1/models`), Anthropic Messages (`/v1/messages`, `count_tokens`), OpenAI Responses (`/v1/responses`), Google Gemini (`/v1beta/models/*`), and custom per-endpoint `/e/{slug}/v1/*` paths with per-endpoint surface enforcement (`openai`, `anthropic`, `responses`, `gemini`).
-  - Routing & Resilience: multi-account pools, combos, L0/L1/L2 failover with Stream Continuation Engine & atomic tool-call buffering, per-account×model circuit breakers, hard/soft atomic budget reservation & `max_tokens` clamping.
+  - Routing & Resilience: multi-account pools, combos, L0/L1/L2 failover with Stream Continuation Engine & atomic tool-call buffering, per-account×model circuit breakers, and restart-safe hard/soft atomic budget reservation (`account`, `account_model`, `provider_each` independent per-account templates, `provider`, `model`, `apikey`, `endpoint`, `global`) with `max_tokens` clamping, automatic account failover on model caps, strict HTTP `429` (`quota_exhausted`) hard stop when every account exhausts, SQLite startup usage hydration, persistent manual window resets (`POST /api/admin/budgets/:id/reset`), pause/resume (`PATCH /api/admin/budgets/:id`), and Global Emergency Freeze (`POST /api/admin/budgets/freeze` → HTTP `503`).
   - Middleware & Ops: RTK tool-output compressor, Caveman & Ponytail presets, LRU response cache, SSE live event feed, Prometheus `/metrics`, MCP bridge (`POST /mcp`), and AES-256-GCM encrypted credentials/backups.
 - **Providers (`107` built-in + hot-loaded `plugins/`)**:
   - First-class modules for **WorkBuddy / CodeBuddy** (Intl + CN, OAuth polling, quota sync, `11140`/`11128` handling) and **Inferway AI** (dual OpenAI + Anthropic passthrough, dynamic `/models`, `1.5M/day UTC` guard, concurrency cap), plus 100+ cloud, cheap, free-tier, OAuth, and local/self-hosted presets with official website URLs.
 - **Dashboard Command Center (`apps/dashboard`)**:
-  - **Overview**: KPI spotlight cards, animated Traffic River, Account Quota Rings, Live Request Feed + Attempt Waterfall drawer, Light/Dark/System themes, `⌘K` palette.
+  - **Overview**: KPI spotlight cards, animated Traffic River, Account Quota Rings, Live Request Feed + Attempt Waterfall drawer, human-readable Hard Token Limits card, top-bar `FROZEN (503)` alert pill, Light/Dark/System themes, `⌘K` palette.
   - **Providers & Plugins**: Connected Accounts deck with flowing gradient test glow, adopted light-green (healthy) / light-orange (degraded) states, staggered `Test All`, collapse/group controls, tier/status filter pills, 12-emblem procedural SVG engine (`ProviderEmblem.tsx`), direct website URL chips, animated `+ Connect` button, and YAML hot-load modal.
   - **Endpoints & Keys**: Redesigned Studio with OpenAI / Anthropic / Dual endpoint presets, fine-grained surface toggles, live URL preview, RTK/Caveman/L2 controls, scoped Virtual API Keys, and tabbed Client Setup Snippets (Cursor, Codex, Claude Code, cURL OAI/Claude, WorkBuddy).
-  - **Routes & Combos, Token Limits, Translator IR, Playground, Settings & Ops** live with current previews in `docs/screenshots/`.
+  - **Token Limits Studio (`BudgetsView.tsx`)**: Redesigned Studio with visual Provider/Account/Model pickers (`ProviderEmblem`, zero raw IDs), `Each Account` (auto-failover pool) / `One Account` / `Shared Pool` + `API Key` / `Endpoint` / `Global` scopes, searchable catalog + custom model chips, quick presets, expandable multi-window/Hard-vs-Soft/drain-threshold/UTC reset controls, live Guard Cards with Auto-Failover Pool Order strips (`ACTIVE → STANDBY → CAPPED`), inline Edit/Pause/Reset/Delete, Built-in Provider Default Guards with one-click Override, and a guarded Global Emergency Freeze kill-switch.
+  - **Routes & Combos, Translator IR, Playground, Settings & Ops** live with current previews in `docs/screenshots/`.
 
 ## 7. Project Roadmap
 
 ### Phase 1 — Near-Term Polish & CLI Ergonomics (`v0.2`)
 - **Custom Gemini Endpoints & Surface Completeness**: Add `/e/{slug}/v1beta/models/*` scoped Gemini routing + `/v1/responses/compact` support and dedicated E2E tests for surface toggling.
-- **Dashboard Studio Parity**: Upgrade **Token Limits (Budgets)** and **Playground** UIs to match the redesigned Providers & Endpoints studios, plus one-click request replay from the Live Request Feed into Playground.
+- **Dashboard Studio Parity**: Upgrade **Playground** UI to match the redesigned Providers, Endpoints, and Token Limits studios, plus one-click request replay from the Live Request Feed into Playground.
 - **Smarter Quotas**: Add learned 429 quota inference and projected exhaustion countdowns on Account Quota Rings.
 - **Developer CLI & Auto-Config**: Implement `omni create provider` / `omni test provider` conformance commands and safe `.bak`-backed one-click config writers for Claude Code, Codex, Cursor, Cline, and WorkBuddy.
 
