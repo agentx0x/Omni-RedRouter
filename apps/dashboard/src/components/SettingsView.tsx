@@ -33,24 +33,24 @@ export function SettingsView() {
         <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
           <Shield className="h-3.5 w-3.5 text-red-400" /> Users & RBAC
         </h3>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <input
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             placeholder="username"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs outline-none"
+            className="min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs outline-none"
           />
           <input
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="password"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs outline-none"
+            className="min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs outline-none"
           />
           <select
             value={role}
             onChange={(e) => setRole(e.target.value as typeof role)}
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs"
+            className="min-w-0 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs"
           >
             <option value="admin">Admin</option>
             <option value="operator">Operator</option>
@@ -99,11 +99,11 @@ export function SettingsView() {
         <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
           <Webhook className="h-3.5 w-3.5 text-amber-400" /> Alert Webhooks (Discord / Telegram / HTTP)
         </h3>
-        <div className="flex gap-2">
+        <div className="flex flex-col gap-2 sm:flex-row">
           <select
             value={hookType}
             onChange={(e) => setHookType(e.target.value as typeof hookType)}
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs"
+            className="shrink-0 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs"
           >
             <option value="discord">Discord</option>
             <option value="telegram">Telegram</option>
@@ -113,7 +113,7 @@ export function SettingsView() {
             value={hookUrl}
             onChange={(e) => setHookUrl(e.target.value)}
             placeholder="https://discord.com/api/webhooks/..."
-            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs outline-none"
           />
           <button
             onClick={async () => {
@@ -124,7 +124,7 @@ export function SettingsView() {
               setHookUrl('');
               void qc.invalidateQueries({ queryKey: ['alerts'] });
             }}
-            className="omni-press rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500"
+            className="omni-press shrink-0 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-500"
           >
             Add
           </button>
@@ -141,7 +141,7 @@ export function SettingsView() {
       {/* Response Cache & Built-in MCP Bridge */}
       <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 text-xs">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Smart Cache, Prometheus & MCP Bridge</h3>
-        <div className="grid grid-cols-3 gap-2 font-mono">
+        <div className="grid grid-cols-1 gap-2 font-mono sm:grid-cols-3">
           <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
             <div className="text-[10px] text-zinc-500">CACHE ENTRIES</div>
             <div className="mt-0.5 text-sm font-bold text-zinc-100">

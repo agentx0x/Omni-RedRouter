@@ -395,12 +395,12 @@ export function EndpointsView({
             {/* Protocol Base Selector Cards (OpenAI / Anthropic / Dual) */}
             <div className="mt-4">
               <div className="mb-2 text-[11px] font-medium text-zinc-400">Endpoint API Base</div>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
                 {(
                   [
                     {
                       id: 'openai' as const,
-                      title: 'OpenAI Endpoint',
+                      title: 'OpenAI',
                       path: '/v1/chat/completions',
                       hint: 'Cursor · Codex · OpenAI SDK',
                       color: '#10b981',
@@ -408,7 +408,7 @@ export function EndpointsView({
                     },
                     {
                       id: 'anthropic' as const,
-                      title: 'Anthropic Endpoint',
+                      title: 'Anthropic',
                       path: '/v1/messages',
                       hint: 'Claude Code · Anthropic SDK',
                       color: '#f59e0b',
@@ -448,9 +448,9 @@ export function EndpointsView({
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1.5">
-                        <span className="text-xs font-semibold">{p.title}</span>
+                        <span className="min-w-0 truncate text-xs font-semibold">{p.title}</span>
                         <span
-                          className="rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-bold"
+                          className="shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-bold"
                           style={{
                             borderColor: selected ? p.color : 'rgba(63,63,70,0.7)',
                             backgroundColor: selected ? p.color : 'rgba(39,39,42,0.7)',
@@ -636,7 +636,7 @@ export function EndpointsView({
 
           {/* Configured Endpoints Deck */}
           <div className="rounded-2xl border border-zinc-800/90 bg-zinc-900/50 p-4">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-1.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                 Active Endpoints ({endpoints.length})
               </h3>
@@ -817,7 +817,7 @@ export function EndpointsView({
             </div>
 
             <div className="mt-3.5 space-y-2">
-              <div className="flex gap-2">
+              <div className="flex flex-col gap-2 sm:flex-row">
                 <input
                   value={keyLabel}
                   onChange={(e) => setKeyLabel(e.target.value)}
@@ -830,7 +830,7 @@ export function EndpointsView({
                   whileHover={{ y: -1, scale: 1.02 }}
                   whileTap={{ scale: 0.96 }}
                   onClick={handleGenerateKey}
-                  className="group/btn relative inline-flex shrink-0 items-center gap-1.5 overflow-hidden rounded-xl bg-gradient-to-r from-red-600 to-rose-600 px-3.5 py-2 text-xs font-semibold text-white shadow-[0_8px_22px_-8px_rgba(239,68,68,0.7)] hover:brightness-110 disabled:opacity-60"
+                  className="group/btn relative inline-flex shrink-0 items-center justify-center gap-1.5 overflow-hidden rounded-xl bg-gradient-to-r from-red-600 to-rose-600 px-3.5 py-2 text-xs font-semibold text-white shadow-[0_8px_22px_-8px_rgba(239,68,68,0.7)] hover:brightness-110 disabled:opacity-60"
                 >
                   <span className="connect-btn-sheen pointer-events-none absolute inset-y-0 left-0 w-1/2" />
                   <KeyRound className="relative z-10 h-3.5 w-3.5" />
@@ -988,10 +988,10 @@ export function EndpointsView({
                         'Copied OpenAI Base URL'
                       )
                     }
-                    className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono text-[10.5px] text-emerald-300 hover:border-emerald-400/60"
+                    className="omni-press inline-flex max-w-full items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono text-[10.5px] text-emerald-300 hover:border-emerald-400/60"
                   >
-                    {copiedId === 'oai-base' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                    OpenAI Base: {snippetsData.openaiBaseUrl ?? snippetsData.baseUrl}
+                    {copiedId === 'oai-base' ? <Check className="h-3 w-3 shrink-0" /> : <Copy className="h-3 w-3 shrink-0" />}
+                    <span className="truncate">OpenAI Base: {snippetsData.openaiBaseUrl ?? snippetsData.baseUrl}</span>
                   </button>
                 )}
                 {selectedSurfaces.anthropic && (
@@ -1004,10 +1004,12 @@ export function EndpointsView({
                         'Copied Anthropic Base URL'
                       )
                     }
-                    className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 font-mono text-[10.5px] text-amber-300 hover:border-amber-400/60"
+                    className="omni-press inline-flex max-w-full items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 font-mono text-[10.5px] text-amber-300 hover:border-amber-400/60"
                   >
-                    {copiedId === 'ant-base' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                    Anthropic Base: {snippetsData.anthropicBaseUrl ?? snippetsData.baseUrl.replace(/\/v1$/, '')}
+                    {copiedId === 'ant-base' ? <Check className="h-3 w-3 shrink-0" /> : <Copy className="h-3 w-3 shrink-0" />}
+                    <span className="truncate">
+                      Anthropic Base: {snippetsData.anthropicBaseUrl ?? snippetsData.baseUrl.replace(/\/v1$/, '')}
+                    </span>
                   </button>
                 )}
               </div>
@@ -1034,7 +1036,7 @@ export function EndpointsView({
                       type="button"
                       onClick={() => setSnippetTab(t.id)}
                       className={`relative rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                        active ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+                        active ? 'text-zinc-50' : 'text-zinc-400 hover:text-zinc-200'
                       }`}
                     >
                       {active && (

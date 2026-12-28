@@ -162,8 +162,9 @@ export function TrafficRiver({
         </div>
       </div>
 
-      {/* Main Interactive Flow Stage */}
-      <div className="relative h-[248px] w-full select-none">
+      {/* Main Interactive Flow Stage (horizontally scrollable on narrow screens so nodes never overlap) */}
+      <div className="overflow-x-auto pb-1">
+        <div className="relative h-[248px] min-w-[600px] w-full select-none">
         {/* Precision SVG Beams & Luminous Comet Trails */}
         <svg
           viewBox="0 0 1000 300"
@@ -498,10 +499,11 @@ export function TrafficRiver({
             );
           })}
         </div>
+        </div>
       </div>
 
       {/* Subtle footer legend */}
-      <div className="relative z-10 mt-2 flex items-center justify-between border-t border-zinc-800/70 pt-2.5 text-[10px] text-zinc-500">
+      <div className="relative z-10 mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 pt-2.5 text-[10px] text-zinc-500">
         <span className="inline-flex items-center gap-1.5">
           <Sparkles className="h-3 w-3 text-red-400" />
           Zero-drop failover: same-model account → fallback combo → mid-stream continuation

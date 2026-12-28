@@ -27,48 +27,13 @@ function resolveVibrantColor(provider: ProviderItem, index: number): string {
   return provider.manifest.color!;
 }
 
-function getTierBadgeStyle(tier: string, hovered: boolean, accent: string) {
+function getTierBadgeClasses(tier: string): string {
   const t = tier.toLowerCase();
-  if (hovered) {
-    return {
-      backgroundColor: `${accent}24`,
-      borderColor: `${accent}66`,
-      color: '#f4f4f5',
-    };
-  }
-  if (t === 'free') {
-    return {
-      backgroundColor: 'rgba(16, 185, 129, 0.12)',
-      borderColor: 'rgba(52, 211, 153, 0.35)',
-      color: '#6ee7b7',
-    };
-  }
-  if (t === 'cheap') {
-    return {
-      backgroundColor: 'rgba(14, 165, 233, 0.12)',
-      borderColor: 'rgba(56, 189, 248, 0.35)',
-      color: '#7dd3fc',
-    };
-  }
-  if (t === 'subscription') {
-    return {
-      backgroundColor: 'rgba(168, 85, 247, 0.14)',
-      borderColor: 'rgba(192, 132, 252, 0.38)',
-      color: '#d8b4fe',
-    };
-  }
-  if (t === 'local') {
-    return {
-      backgroundColor: 'rgba(20, 184, 166, 0.12)',
-      borderColor: 'rgba(45, 212, 191, 0.35)',
-      color: '#5eead4',
-    };
-  }
-  return {
-    backgroundColor: 'rgba(245, 158, 11, 0.1)',
-    borderColor: 'rgba(251, 191, 36, 0.28)',
-    color: '#fcd34d',
-  };
+  if (t === 'free') return 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300';
+  if (t === 'cheap') return 'border-sky-500/40 bg-sky-500/12 text-sky-300';
+  if (t === 'subscription') return 'border-indigo-500/40 bg-indigo-500/14 text-indigo-300';
+  if (t === 'local') return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300';
+  return 'border-amber-500/35 bg-amber-500/12 text-amber-300';
 }
 
 function getAuthLabel(provider: ProviderItem): string {
@@ -215,8 +180,7 @@ export function ProviderCard({
           </div>
 
           <span
-            className="shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide transition-colors duration-200"
-            style={getTierBadgeStyle(provider.manifest.tier, hovered, accent)}
+            className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide transition-colors duration-200 ${getTierBadgeClasses(provider.manifest.tier)}`}
           >
             {provider.manifest.tier}
           </span>
@@ -290,20 +254,19 @@ export function ProviderCard({
           style={
             hovered
               ? {
-                  background: `linear-gradient(135deg, ${accent}38, rgba(244, 63, 94, 0.28))`,
+                  background: `linear-gradient(135deg, ${accent}32, rgba(244, 63, 94, 0.24))`,
                   borderColor: `${accent}99`,
-                  color: '#ffffff',
-                  boxShadow: `0 6px 20px -6px ${accent}85, inset 0 1px 0 rgba(255,255,255,0.22)`,
+                  boxShadow: `0 6px 20px -6px ${accent}75, inset 0 1px 0 rgba(255,255,255,0.22)`,
                 }
-              : isConnected
-                ? {
-                    backgroundColor: 'rgba(16, 185, 129, 0.14)',
-                    borderColor: 'rgba(52, 211, 153, 0.42)',
-                    color: '#a7f3d0',
-                  }
-                : undefined
+              : undefined
           }
-          className="group/btn relative inline-flex items-center gap-1.5 overflow-hidden rounded-lg border border-zinc-700/80 bg-zinc-800/90 px-3 py-1.5 text-xs font-semibold text-zinc-100 transition-colors duration-200"
+          className={`group/btn relative inline-flex items-center gap-1.5 overflow-hidden rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors duration-200 ${
+            hovered
+              ? 'text-zinc-50'
+              : isConnected
+                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                : 'border-zinc-700/80 bg-zinc-800/90 text-zinc-100'
+          }`}
         >
           {/* Hover diagonal glossy sheen */}
           <span className="connect-btn-sheen pointer-events-none absolute inset-y-0 left-0 w-1/2" />

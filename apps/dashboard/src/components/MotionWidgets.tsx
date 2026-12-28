@@ -73,9 +73,11 @@ export function QuotaRing({
             </span>
           )}
         </div>
-        <div className="mt-0.5 flex items-center justify-between text-[11px] text-zinc-400">
-          <span className="truncate font-mono text-zinc-500">{providerId}</span>
-          <span className="tabular-nums font-mono text-[10px] text-zinc-400">⏱ {formatCountdown(resetAt)}</span>
+        <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+          <span className="min-w-0 truncate font-mono text-zinc-500">{providerId}</span>
+          <span className="shrink-0 whitespace-nowrap tabular-nums font-mono text-[10px] text-zinc-400">
+            ⏱ {formatCountdown(resetAt)}
+          </span>
         </div>
       </div>
     </motion.div>

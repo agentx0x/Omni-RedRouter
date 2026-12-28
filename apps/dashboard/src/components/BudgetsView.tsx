@@ -762,7 +762,7 @@ export function BudgetsView({
             </div>
 
             {/* Scope Tabs */}
-            <div className="mt-4 grid grid-cols-4 gap-1 rounded-xl border border-zinc-800/90 bg-zinc-950/80 p-1">
+            <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl border border-zinc-800/90 bg-zinc-950/80 p-1 sm:grid-cols-4">
               {(
                 [
                   { id: 'provider' as const, label: 'Provider', icon: Cpu },
@@ -778,14 +778,14 @@ export function BudgetsView({
                     key={t.id}
                     type="button"
                     onClick={() => setTargetTab(t.id)}
-                    className={`omni-press flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                    className={`omni-press flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
                       active
                         ? 'bg-red-500/20 text-red-200 ring-1 ring-red-500/40'
                         : 'text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span className="truncate">{t.label}</span>
+                    <Icon className="h-3 w-3 shrink-0" />
+                    <span>{t.label}</span>
                   </button>
                 );
               })}
@@ -828,7 +828,7 @@ export function BudgetsView({
                   {/* Account Scope Mode Selector */}
                   <div>
                     <label className="mb-1.5 block text-xs font-medium text-zinc-300">Account Scope</label>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                       {(
                         [
                           {
@@ -1078,7 +1078,7 @@ export function BudgetsView({
                 {windows.map((win, idx) => (
                   <div
                     key={idx}
-                    className="grid grid-cols-12 items-center gap-2 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-2"
+                    className="grid grid-cols-1 items-center gap-2 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-2 sm:grid-cols-12"
                   >
                     <input
                       value={win.limitInput}
@@ -1088,7 +1088,7 @@ export function BudgetsView({
                         )
                       }
                       placeholder="1M or 500000"
-                      className="col-span-4 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-red-500/60"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-red-500/60 sm:col-span-4"
                     />
                     <select
                       value={win.unit}
@@ -1106,7 +1106,7 @@ export function BudgetsView({
                           )
                         );
                       }}
-                      className="col-span-3 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none sm:col-span-3"
                     >
                       <option value="tokens">Tokens</option>
                       <option value="requests">Requests</option>
@@ -1129,7 +1129,7 @@ export function BudgetsView({
                           )
                         );
                       }}
-                      className={`${windows.length > 1 ? 'col-span-4' : 'col-span-5'} rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none`}
+                      className={`${windows.length > 1 ? 'sm:col-span-4' : 'sm:col-span-5'} w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none`}
                     >
                       <option value="daily">Daily (UTC)</option>
                       <option value="weekly">Weekly (UTC)</option>
@@ -1143,7 +1143,7 @@ export function BudgetsView({
                       <button
                         type="button"
                         onClick={() => setWindows((prev) => prev.filter((_, i) => i !== idx))}
-                        className="col-span-1 flex items-center justify-center rounded-lg p-1 text-zinc-500 hover:text-red-400"
+                        className="flex items-center justify-center rounded-lg p-1 text-zinc-500 hover:text-red-400 sm:col-span-1"
                         title="Remove window"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -1158,17 +1158,17 @@ export function BudgetsView({
                 <button
                   type="button"
                   onClick={() => setShowAdvanced((v) => !v)}
-                  className="flex w-full items-center justify-between px-3 py-2.5 text-xs font-medium text-zinc-300 hover:text-zinc-100"
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-xs font-medium text-zinc-300 hover:text-zinc-100"
                 >
-                  <span className="inline-flex items-center gap-1.5">
-                    <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
-                    Advanced Controls
-                    <span className="font-mono text-[10.5px] text-zinc-500">
-                      ({mode === 'hard' ? 'Hard Cap' : 'Soft Warn'} · Drain {drainPct}%)
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                    <span className="whitespace-nowrap">Advanced Controls</span>
+                    <span className="truncate font-mono text-[10.5px] text-zinc-500">
+                      ({mode === 'hard' ? 'Hard' : 'Soft'} · {drainPct}%)
                     </span>
                   </span>
                   <ChevronDown
-                    className={`h-4 w-4 text-zinc-500 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
+                    className={`h-4 w-4 shrink-0 text-zinc-500 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
                   />
                 </button>
 
@@ -1571,8 +1571,8 @@ export function BudgetsView({
                               <div key={acct.connectionId} className="inline-flex items-center gap-1.5">
                                 <div className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${chipTone}`}>
                                   <span className="font-medium">{acct.label}</span>
-                                  <span className="font-mono text-[10px] tabular-nums opacity-85">{pct}%</span>
-                                  <span className="text-[9.5px] font-semibold uppercase tracking-wide opacity-90">
+                                  <span className="font-mono text-[10px] font-semibold tabular-nums">{pct}%</span>
+                                  <span className="text-[9.5px] font-semibold uppercase tracking-wide">
                                     {acct.state}
                                   </span>
                                 </div>

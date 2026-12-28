@@ -12,6 +12,7 @@ import {
   KeyRound,
   Layers,
   LayoutDashboard,
+  Menu,
   Pause,
   Play,
   Plus,
@@ -84,6 +85,7 @@ export default function App() {
   const [tab, setTab] = useState<NavTab>('overview');
   const [paused, setPaused] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
 
   const { pulseCount, lastFailover } = useLiveEvents(paused);
@@ -96,6 +98,7 @@ export default function App() {
         setCmdOpen((o) => !o);
       } else if (e.key === 'Escape') {
         setCmdOpen(false);
+        setMobileNavOpen(false);
         setSelectedLogId(null);
       }
     };
@@ -142,168 +145,225 @@ export default function App() {
       : '100.0';
   const savedUsd = ov ? Math.max(0, ov.stats.estimatedListUsd - ov.stats.costUsd) : 0;
 
-  return (
-    <div className="flex min-h-screen text-zinc-100">
-      {/* Redesigned Obsidian Glass Main Menu Sidebar */}
-      <aside className="relative sticky top-0 flex h-screen w-68 shrink-0 flex-col overflow-hidden border-r border-zinc-800/80 bg-gradient-to-b from-zinc-950 via-[#0b0b0f] to-zinc-950 px-3.5 py-4">
-        {/* Subtle top crimson atmospheric glow */}
-        <div className="pointer-events-none absolute -left-10 -top-12 h-40 w-44 rounded-full bg-red-500/15 blur-3xl" />
+  const renderSidebarContent = (isDrawer: boolean) => (
+    <>
+      {/* Subtle top crimson atmospheric glow */}
+      <div className="pointer-events-none absolute -left-10 -top-12 h-40 w-44 rounded-full bg-red-500/15 blur-3xl" />
 
-        {/* Brand Header */}
-        <div className="relative z-10 mb-5 flex items-center justify-between rounded-2xl border border-zinc-800/80 bg-zinc-900/55 px-3 py-2.5 shadow-inner">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-red-500/25 to-red-600/10 text-red-400 ring-1 ring-red-500/45 shadow-[0_0_18px_rgba(239,68,68,0.28)]">
-              <Zap className="h-4.5 w-4.5" />
-            </div>
-            <div>
-              <div className="text-[15px] font-bold tracking-tight text-zinc-50">Omni-RedRouter</div>
-              <div className="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#10b981]" />
-                <span>v0.1 · online</span>
-              </div>
+      {/* Brand Header */}
+      <div className="relative z-10 mb-5 flex items-center justify-between rounded-2xl border border-zinc-800/80 bg-zinc-900/55 px-3 py-2.5 shadow-inner">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-red-500/25 to-red-600/10 text-red-400 ring-1 ring-red-500/45 shadow-[0_0_18px_rgba(239,68,68,0.28)]">
+            <Zap className="h-4.5 w-4.5" />
+          </div>
+          <div className="min-w-0">
+            <div className="truncate text-[15px] font-bold tracking-tight text-zinc-50">Omni-RedRouter</div>
+            <div className="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#10b981]" />
+              <span>v0.1 · online</span>
             </div>
           </div>
         </div>
+        {isDrawer && (
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            aria-label="Close navigation menu"
+            className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:text-zinc-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
+      </div>
 
-        {/* Grouped Animated Navigation */}
-        <nav className="relative z-10 flex flex-1 flex-col gap-4 overflow-y-auto pr-0.5">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.section} className="space-y-1">
-              <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
-                {group.section}
-              </div>
-              {group.items.map((item) => {
-                const Icon = item.icon;
-                const active = tab === item.id;
-                const badge =
-                  item.id === 'providers' && ov?.system.providersCount
-                    ? String(ov.system.providersCount)
-                    : item.id === 'combos' && ov?.system.combosCount
-                      ? String(ov.system.combosCount)
-                      : null;
+      {/* Grouped Animated Navigation */}
+      <nav className="relative z-10 flex flex-1 flex-col gap-4 overflow-y-auto pr-0.5">
+        {NAV_GROUPS.map((group) => (
+          <div key={group.section} className="space-y-1">
+            <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+              {group.section}
+            </div>
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              const badge =
+                item.id === 'providers' && ov?.system.providersCount
+                  ? String(ov.system.providersCount)
+                  : item.id === 'combos' && ov?.system.combosCount
+                    ? String(ov.system.combosCount)
+                    : null;
 
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => setTab(item.id)}
-                    className={`omni-press group relative flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors ${
-                      active ? 'text-white' : 'text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-100'
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setTab(item.id);
+                    if (isDrawer) setMobileNavOpen(false);
+                  }}
+                  className={`omni-press group relative flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                    active ? 'text-zinc-50' : 'text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-100'
+                  }`}
+                >
+                  {active && (
+                    <motion.div
+                      layoutId={isDrawer ? 'sidebar-active-pill-drawer' : 'sidebar-active-pill'}
+                      transition={{ type: 'spring', duration: 0.35, bounce: 0 }}
+                      className="absolute inset-0 rounded-xl border border-red-500/40 bg-gradient-to-r from-red-500/20 via-red-500/10 to-transparent shadow-[0_6px_20px_-8px_rgba(239,68,68,0.45)]"
+                    />
+                  )}
+
+                  <span
+                    className={`relative z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                      active
+                        ? 'border-red-500/40 bg-red-500/20 text-red-300'
+                        : 'border-zinc-800/80 bg-zinc-900/80 text-zinc-400 group-hover:border-zinc-700 group-hover:text-zinc-200'
                     }`}
                   >
-                    {active && (
-                      <motion.div
-                        layoutId="sidebar-active-pill"
-                        transition={{ type: 'spring', duration: 0.35, bounce: 0 }}
-                        className="absolute inset-0 rounded-xl border border-red-500/40 bg-gradient-to-r from-red-500/20 via-red-500/10 to-transparent shadow-[0_6px_20px_-8px_rgba(239,68,68,0.45)]"
-                      />
-                    )}
+                    <Icon className="h-3.5 w-3.5" />
+                  </span>
 
+                  <div className="relative z-10 min-w-0 flex-1">
+                    <div className="truncate text-[13.5px] font-medium leading-tight">{item.label}</div>
+                    <div className={`truncate text-[10.5px] leading-tight ${active ? 'text-red-300' : 'text-zinc-500'}`}>
+                      {item.desc}
+                    </div>
+                  </div>
+
+                  {badge && (
                     <span
-                      className={`relative z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
-                        active
-                          ? 'border-red-500/40 bg-red-500/20 text-red-300'
-                          : 'border-zinc-800/80 bg-zinc-900/80 text-zinc-400 group-hover:border-zinc-700 group-hover:text-zinc-200'
+                      className={`relative z-10 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        active ? 'bg-red-500/25 text-red-200' : 'bg-zinc-800/90 text-zinc-400'
                       }`}
                     >
-                      <Icon className="h-3.5 w-3.5" />
+                      {badge}
                     </span>
-
-                    <div className="relative z-10 min-w-0 flex-1">
-                      <div className="truncate text-[13.5px] font-medium leading-tight">{item.label}</div>
-                      <div className={`truncate text-[10.5px] leading-tight ${active ? 'text-red-200/70' : 'text-zinc-500'}`}>
-                        {item.desc}
-                      </div>
-                    </div>
-
-                    {badge && (
-                      <span
-                        className={`relative z-10 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                          active ? 'bg-red-500/30 text-red-100' : 'bg-zinc-800/90 text-zinc-400'
-                        }`}
-                      >
-                        {badge}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
-
-        {/* System Telemetry Footer */}
-        <div className="relative z-10 mt-3 rounded-2xl border border-zinc-800/85 bg-zinc-900/60 p-3 text-xs text-zinc-400">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-1.5 font-medium text-zinc-300">
-              <Server className="h-3.5 w-3.5 text-emerald-400" /> Server RAM
-            </span>
-            <span className="tabular-nums font-mono font-semibold text-zinc-100">{ov?.system.memoryRssMb ?? '—'} MB</span>
+                  )}
+                </button>
+              );
+            })}
           </div>
-          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-800">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-red-500 transition-all duration-500"
-              style={{ width: `${Math.min(100, Math.round(((ov?.system.memoryRssMb ?? 64) / 256) * 100))}%` }}
-            />
-          </div>
-          <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-500">
-            <span>{ov?.system.providersCount ?? 0} providers loaded</span>
-            <span className="font-mono text-zinc-400">⌘K</span>
-          </div>
+        ))}
+      </nav>
+
+      {/* System Telemetry Footer */}
+      <div className="relative z-10 mt-3 rounded-2xl border border-zinc-800/85 bg-zinc-900/60 p-3 text-xs text-zinc-400">
+        <div className="flex items-center justify-between">
+          <span className="flex items-center gap-1.5 font-medium text-zinc-300">
+            <Server className="h-3.5 w-3.5 text-emerald-400" /> Server RAM
+          </span>
+          <span className="tabular-nums font-mono font-semibold text-zinc-100">{ov?.system.memoryRssMb ?? '—'} MB</span>
         </div>
+        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-800">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-red-500 transition-all duration-500"
+            style={{ width: `${Math.min(100, Math.round(((ov?.system.memoryRssMb ?? 64) / 256) * 100))}%` }}
+          />
+        </div>
+        <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-500">
+          <span>{ov?.system.providersCount ?? 0} providers loaded</span>
+          <span className="font-mono text-zinc-400">⌘K</span>
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <div className="flex min-h-screen overflow-x-clip text-zinc-100">
+      {/* Desktop Obsidian Glass Sidebar (lg and up) */}
+      <aside className="relative sticky top-0 hidden h-screen w-64 shrink-0 flex-col overflow-hidden border-r border-zinc-800/80 bg-gradient-to-b from-zinc-950 via-[#0b0b0f] to-zinc-950 px-3.5 py-4 lg:flex">
+        {renderSidebarContent(false)}
       </aside>
+
+      {/* Mobile & Tablet Slide-Over Navigation Drawer (< lg) */}
+      <AnimatePresence>
+        {mobileNavOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            onClick={() => setMobileNavOpen(false)}
+            className="fixed inset-0 z-50 flex bg-black/65 backdrop-blur-xs lg:hidden"
+          >
+            <motion.aside
+              initial={{ x: -280 }}
+              animate={{ x: 0 }}
+              exit={{ x: -280 }}
+              transition={{ type: 'spring', duration: 0.32, bounce: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="relative flex h-full w-72 max-w-[84vw] flex-col overflow-hidden border-r border-zinc-800/90 bg-gradient-to-b from-zinc-950 via-[#0b0b0f] to-zinc-950 px-3.5 py-4 shadow-2xl"
+            >
+              {renderSidebarContent(true)}
+            </motion.aside>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Translucent Top Bar */}
-        <header className="sticky top-0 z-20 flex items-center justify-between border-b border-zinc-800/70 bg-zinc-950/75 px-6 py-3.5 backdrop-blur-md">
-          <div className="flex items-center gap-3">
-            <h1 className="text-base font-semibold tracking-tight text-zinc-100">
+        <header className="sticky top-0 z-20 flex items-center justify-between gap-2 border-b border-zinc-800/70 bg-zinc-950/80 px-3.5 py-3 backdrop-blur-md sm:px-6">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              className="omni-press inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-200 hover:border-zinc-700 lg:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-100 sm:text-base">
               {NAV_ITEMS.find((n) => n.id === tab)?.label}
             </h1>
             {ov?.globalFreeze && (
               <button
                 type="button"
                 onClick={() => setTab('budgets')}
-                className="flex items-center gap-1.5 rounded-full border border-red-500/60 bg-red-600/20 px-2.5 py-0.5 text-[11px] font-semibold text-red-200 hover:bg-red-600/30"
+                className="flex shrink-0 items-center gap-1 rounded-full border border-red-500/60 bg-red-600/20 px-2 py-0.5 text-[10.5px] font-semibold text-red-200 hover:bg-red-600/30"
               >
                 <ShieldAlert className="h-3 w-3 text-red-400" />
-                <span>FROZEN (503)</span>
+                <span>FROZEN</span>
               </button>
             )}
             {lastFailover && (
               <motion.div
                 layoutId="failover-pill"
-                className="flex items-center gap-1.5 rounded-full border border-red-500/40 bg-red-500/10 px-2.5 py-0.5 text-[11px] text-red-300"
+                className="hidden items-center gap-1.5 rounded-full border border-red-500/40 bg-red-500/10 px-2.5 py-0.5 text-[11px] text-red-300 xl:flex"
               >
                 <ShieldAlert className="h-3 w-3" />
-                <span>
+                <span className="max-w-xs truncate">
                   Failover: {lastFailover.fromProviderId} → {lastFailover.toProviderId} ({lastFailover.reason})
                 </span>
               </motion.div>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <ThemeToggle mode={themeMode} onChange={setThemeMode} />
             <button
+              type="button"
               onClick={() => setPaused((p) => !p)}
-              className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700"
+              title={paused ? 'Resume live updates' : 'Pause live updates'}
+              className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 sm:px-2.5"
             >
               {paused ? <Play className="h-3.5 w-3.5 text-emerald-400" /> : <Pause className="h-3.5 w-3.5 text-amber-400" />}
-              {paused ? 'Resume' : 'Live'}
+              <span className="hidden sm:inline">{paused ? 'Resume' : 'Live'}</span>
             </button>
             <button
+              type="button"
               onClick={() => setCmdOpen(true)}
-              className="omni-press inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+              title="Command palette (Ctrl+K)"
+              className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 sm:gap-2 sm:px-2.5"
             >
               <Search className="h-3.5 w-3.5" />
-              <span>Jump...</span>
-              <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">⌘K</kbd>
+              <span className="hidden md:inline">Jump</span>
+              <kbd className="hidden rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 sm:inline">⌘K</kbd>
             </button>
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 p-6">
+        <main className="mx-auto w-full max-w-7xl flex-1 p-3.5 sm:p-5 lg:p-6">
           {tab === 'overview' && (
             <div className="space-y-4">
               {/* Row 1: One-Glance Spotlight KPI Strip */}
@@ -602,7 +662,7 @@ export default function App() {
       {/* Instant ⌘K Command Palette (No Animation per Design Rules) */}
       {cmdOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-24"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 px-3 pt-16 sm:pt-24"
           onClick={() => setCmdOpen(false)}
         >
           <div
@@ -1032,7 +1092,7 @@ function ProvidersView({
       {/* Add Account Modal (Auto-Generated from Provider Schema) */}
       {addingProvider && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-5">
+          <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950 p-5">
             <h3 className="text-sm font-semibold text-zinc-100">Connect {addingProvider.manifest.name}</h3>
             <p className="mt-0.5 text-xs text-zinc-400">Credentials are encrypted with AES-256-GCM at rest.</p>
             <div className="mt-4 space-y-3">
@@ -1089,7 +1149,7 @@ function ProvidersView({
       {/* Add Custom YAML Plugin Modal */}
       {yamlModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-950 p-5">
+          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950 p-5">
             <h3 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-100">
               <Sparkles className="h-4 w-4 text-red-400" /> Add Modular YAML Provider (Hot-Loaded)
             </h3>
@@ -1477,16 +1537,16 @@ function PlaygroundView({ combos }: { combos: Array<{ name: string }> }) {
 
   return (
     <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-      <div className="flex gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row">
         <input
           value={model}
           onChange={(e) => setModel(e.target.value)}
-          className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs outline-none"
+          className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs outline-none focus:border-red-500/60"
         />
         <button
           disabled={loading}
           onClick={send}
-          className="omni-press inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
+          className="omni-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
         >
           <Send className="h-3.5 w-3.5" /> {loading ? 'Streaming...' : 'Send'}
         </button>

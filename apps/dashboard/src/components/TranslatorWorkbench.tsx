@@ -38,24 +38,34 @@ export function TranslatorWorkbench() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
-        <span className="text-zinc-400">From:</span>
-        <select value={from} onChange={(e) => setFrom(e.target.value as typeof from)} className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5">
-          <option value="openai">OpenAI Chat (/v1/chat/completions)</option>
-          <option value="anthropic">Anthropic Messages (/v1/messages)</option>
-          <option value="responses">OpenAI Responses (/v1/responses)</option>
-          <option value="gemini">Google Gemini (/v1beta)</option>
-        </select>
-        <span className="text-zinc-500">→</span>
-        <span className="text-zinc-400">To:</span>
-        <select value={to} onChange={(e) => setTo(e.target.value as typeof to)} className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5">
-          <option value="anthropic">Anthropic Messages</option>
-          <option value="openai">OpenAI Chat</option>
-          <option value="responses">OpenAI Responses</option>
-          <option value="gemini">Google Gemini</option>
-        </select>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <span className="text-zinc-400">From:</span>
+          <select
+            value={from}
+            onChange={(e) => setFrom(e.target.value as typeof from)}
+            className="max-w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 outline-none"
+          >
+            <option value="openai">OpenAI Chat (/v1/chat/completions)</option>
+            <option value="anthropic">Anthropic Messages (/v1/messages)</option>
+            <option value="responses">OpenAI Responses (/v1/responses)</option>
+            <option value="gemini">Google Gemini (/v1beta)</option>
+          </select>
+          <span className="text-zinc-500">→</span>
+          <span className="text-zinc-400">To:</span>
+          <select
+            value={to}
+            onChange={(e) => setTo(e.target.value as typeof to)}
+            className="max-w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 outline-none"
+          >
+            <option value="anthropic">Anthropic Messages</option>
+            <option value="openai">OpenAI Chat</option>
+            <option value="responses">OpenAI Responses</option>
+            <option value="gemini">Google Gemini</option>
+          </select>
+        </div>
         <button
           onClick={runTranslate}
-          className="omni-press ml-auto rounded-lg bg-red-600 px-3.5 py-1.5 font-medium text-white hover:bg-red-500"
+          className="omni-press w-full rounded-lg bg-red-600 px-3.5 py-1.5 font-medium text-white hover:bg-red-500 sm:w-auto"
         >
           Translate via Canonical IR
         </button>
@@ -68,7 +78,7 @@ export function TranslatorWorkbench() {
           onChange={(e) => setInput(e.target.value)}
           className="w-full rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 outline-none focus:border-red-500"
         />
-        <pre className="max-h-[420px] overflow-auto rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-emerald-300">
+        <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-emerald-300">
           {output || '// Click "Translate via Canonical IR" to inspect both IR and translated target payload'}
         </pre>
       </div>
