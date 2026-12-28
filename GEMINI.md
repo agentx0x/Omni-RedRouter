@@ -64,3 +64,41 @@ docs/                 # Technical design guide (DESIGN.md), plans, screenshots
 - Before claiming any task is complete, run the relevant verification commands (`pnpm typecheck`, `pnpm test`, and/or `pnpm --filter @omni/dashboard build`).
 - Use Conventional Commits (`feat(dashboard): ...`, `fix(core): ...`, `chore: ...`).
 - Never commit generated local state (`apps/gateway/data/`, `.env`, `node_modules/`).
+
+## 6. Current Baseline (`v0.1.0` — `main`)
+
+> Last updated: 2026-12-29 · Baseline commit: `f4b9f9f`
+
+- **Build & Test Health**:
+  - `pnpm typecheck`: passing across all 10 workspaces (`apps/*`, `packages/*`, `providers/*`).
+  - `pnpm test`: 10/10 Vitest suites passing (17 tests covering SDK, DB, core routing/budgets, surfaces, middleware, WorkBuddy, Inferway, builtin catalog, and gateway E2E).
+  - Runtime footprint: ~95–120 MB RSS on Node.js 22.5+ with native `node:sqlite` WAL mode.
+- **Gateway & Core Capabilities**:
+  - Universal API surfaces: OpenAI Chat (`/v1/chat/completions`, `/v1/models`), Anthropic Messages (`/v1/messages`, `count_tokens`), OpenAI Responses (`/v1/responses`), Google Gemini (`/v1beta/models/*`), and custom per-endpoint `/e/{slug}/v1/*` paths with per-endpoint surface enforcement (`openai`, `anthropic`, `responses`, `gemini`).
+  - Routing & Resilience: multi-account pools, combos, L0/L1/L2 failover with Stream Continuation Engine & atomic tool-call buffering, per-account×model circuit breakers, hard/soft atomic budget reservation & `max_tokens` clamping.
+  - Middleware & Ops: RTK tool-output compressor, Caveman & Ponytail presets, LRU response cache, SSE live event feed, Prometheus `/metrics`, MCP bridge (`POST /mcp`), and AES-256-GCM encrypted credentials/backups.
+- **Providers (`107` built-in + hot-loaded `plugins/`)**:
+  - First-class modules for **WorkBuddy / CodeBuddy** (Intl + CN, OAuth polling, quota sync, `11140`/`11128` handling) and **Inferway AI** (dual OpenAI + Anthropic passthrough, dynamic `/models`, `1.5M/day UTC` guard, concurrency cap), plus 100+ cloud, cheap, free-tier, OAuth, and local/self-hosted presets with official website URLs.
+- **Dashboard Command Center (`apps/dashboard`)**:
+  - **Overview**: KPI spotlight cards, animated Traffic River, Account Quota Rings, Live Request Feed + Attempt Waterfall drawer, Light/Dark/System themes, `⌘K` palette.
+  - **Providers & Plugins**: Connected Accounts deck with flowing gradient test glow, adopted light-green (healthy) / light-orange (degraded) states, staggered `Test All`, collapse/group controls, tier/status filter pills, 12-emblem procedural SVG engine (`ProviderEmblem.tsx`), direct website URL chips, animated `+ Connect` button, and YAML hot-load modal.
+  - **Endpoints & Keys**: Redesigned Studio with OpenAI / Anthropic / Dual endpoint presets, fine-grained surface toggles, live URL preview, RTK/Caveman/L2 controls, scoped Virtual API Keys, and tabbed Client Setup Snippets (Cursor, Codex, Claude Code, cURL OAI/Claude, WorkBuddy).
+  - **Routes & Combos, Token Limits, Translator IR, Playground, Settings & Ops** live with current previews in `docs/screenshots/`.
+
+## 7. Project Roadmap
+
+### Phase 1 — Near-Term Polish & CLI Ergonomics (`v0.2`)
+- **Custom Gemini Endpoints & Surface Completeness**: Add `/e/{slug}/v1beta/models/*` scoped Gemini routing + `/v1/responses/compact` support and dedicated E2E tests for surface toggling.
+- **Dashboard Studio Parity**: Upgrade **Token Limits (Budgets)** and **Playground** UIs to match the redesigned Providers & Endpoints studios, plus one-click request replay from the Live Request Feed into Playground.
+- **Smarter Quotas**: Add learned 429 quota inference and projected exhaustion countdowns on Account Quota Rings.
+- **Developer CLI & Auto-Config**: Implement `omni create provider` / `omni test provider` conformance commands and safe `.bak`-backed one-click config writers for Claude Code, Codex, Cursor, Cline, and WorkBuddy.
+
+### Phase 2 — Multimodal, Search & Edge Operations (`v0.3`)
+- **Media & Search Surfaces**: Route `/v1/embeddings`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/search`, and `/v1/web/fetch` through unified multi-account pools and budgets.
+- **Privacy & External Compression**: Add optional fail-open Headroom `/v1/compress` hook and configurable pre-upstream PII/secret redaction middleware.
+- **Networking & Tunnels**: Add per-account outbound HTTP/SOCKS proxy pools and lightweight status/control wrappers for `cloudflared` and `tailscale serve`.
+
+### Phase 3 — Scale, Observability & Ecosystem (`v1.0`)
+- **Advanced Routing**: Visual model-equivalence family manager, heuristic Auto-Router (`model: auto`), and Shadow / A-B traffic evaluation.
+- **Deep Observability & Alerts**: OpenTelemetry trace spans per routing attempt and live alert test/delivery rules for Discord, Telegram, and custom webhooks.
+- **Backup Sync & Optional Multi-Node**: Encrypted cloud sync (S3 / Git / WebDAV), optional Postgres/Redis adapters for scaled deployments, and opt-in WebCookie plugin pack kept strictly outside the lightweight core.
