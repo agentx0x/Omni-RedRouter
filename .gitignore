@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+.turbo/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.local
+data/
+logs/
+plugins/*
+!plugins/README.md
+coverage/
+.DS_Store

@@ -1,0 +1,444 @@
+import type { CallContext, ErrorClass, IREvent, IRRequest, IRUsage } from '@omni/provider-sdk';
+import type { BudgetEngine } from '../budget/budget-engine.ts';
+import type { OmniEventBus } from '../events/event-bus.ts';
+import { sanitizeForProvider } from '../ir/sanitizer.ts';
+import { estimateInputTokens } from '../ir/tokenizer.ts';
+import type { PluginRegistry } from '../plugins/registry.ts';
+import type { CircuitBreakerMap } from '../router/circuit-breaker.ts';
+import type { RouteCandidate, RoutePlanner } from '../router/plan-builder.ts';
+import { AtomicToolBuffer } from './tool-buffer.ts';
+
+export interface AttemptRecord {
+  ord: number;
+  connectionId: string;
+  providerId: string;
+  model: string;
+  status: 'ok' | 'error';
+  errorClass?: ErrorClass;
+  errorMessage?: string;
+  ttftMs?: number;
+  durationMs: number;
+  continuation?: boolean;
+}
+
+export interface ExecutionSummary {
+  servedProvider: string | null;
+  servedConnectionId: string | null;
+  servedModel: string | null;
+  usage: IRUsage;
+  ttftMs: number | null;
+  totalMs: number;
+  status: 'ok' | 'failover_ok' | 'error';
+  errorClass: ErrorClass | null;
+  attempts: AttemptRecord[];
+}
+
+/**
+ * Trims overlapping prefix of `nextText` that repeats the suffix of `soFar` (up to 300 chars).
+ */
+export function trimContinuationOverlap(soFar: string, nextText: string): string {
+  if (!soFar || !nextText) return nextText;
+  const maxOverlap = Math.min(300, soFar.length, nextText.length);
+  for (let len = maxOverlap; len >= 8; len--) {
+    if (soFar.endsWith(nextText.slice(0, len))) {
+      return nextText.slice(len);
+    }
+  }
+  return nextText;
+}
+
+export async function* executePlan(params: {
+  request: IRRequest;
+  candidates: RouteCandidate[];
+  continuationMode: 'off' | 'text-only' | 'full';
+  registry: PluginRegistry;
+  budget: BudgetEngine;
+  breakers: CircuitBreakerMap;
+  planner: RoutePlanner;
+  eventBus?: OmniEventBus;
+  fetchImpl?: typeof globalThis.fetch;
+  signal?: AbortSignal;
+  onSummary?: (summary: ExecutionSummary) => void;
+}): AsyncIterable<IREvent> {
+  const tStart = Date.now();
+  const attempts: AttemptRecord[] = [];
+  const totalUsage: IRUsage = { input: 0, output: 0 };
+  let firstTokenAt: number | null = null;
+  let emittedStart = false;
+  let accumulatedText = '';
+  let servedCandidate: RouteCandidate | null = null;
+  let lastError: Extract<IREvent, { type: 'error' }> | null = null;
+  let prevCandidate: RouteCandidate | null = null;
+
+  params.eventBus?.emit({
+    type: 'request.start',
+    requestId: params.request.metadata.requestId,
+    ts: tStart,
+    endpointId: params.request.metadata.endpointId,
+    requestedModel: params.request.model,
+  });
+
+  if (params.candidates.length === 0) {
+    const errEv: Extract<IREvent, { type: 'error' }> = {
+      type: 'error',
+      errorClass: 'quota_exhausted',
+      message: 'No healthy or within-budget provider accounts available for this model/combo.',
+      status: 503,
+      retryable: false,
+    };
+    yield errEv;
+    params.onSummary?.({
+      servedProvider: null,
+      servedConnectionId: null,
+      servedModel: null,
+      usage: totalUsage,
+      ttftMs: null,
+      totalMs: Date.now() - tStart,
+      status: 'error',
+      errorClass: errEv.errorClass,
+      attempts,
+    });
+    return;
+  }
+
+  for (let idx = 0; idx < params.candidates.length; idx++) {
+    const cand = params.candidates[idx]!;
+    const mod = params.registry.get(cand.providerId);
+    if (!mod) continue;
+
+    const isContinuation = accumulatedText.length > 0;
+    if (isContinuation && params.continuationMode === 'off') {
+      break;
+    }
+
+    // Build request for this attempt (original or continuation)
+    let attemptReq: IRRequest = {
+      ...params.request,
+      model: cand.model,
+    };
+    if (isContinuation) {
+      attemptReq = {
+        ...attemptReq,
+        messages: [
+          ...params.request.messages,
+          { role: 'assistant', content: [{ type: 'text', text: accumulatedText }] },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'Continue your previous response seamlessly from the exact point it stopped. Do not repeat anything already written.',
+              },
+            ],
+          },
+        ],
+      };
+    }
+
+    attemptReq = sanitizeForProvider(attemptReq, cand.providerId, mod.manifest.capabilities);
+    const estIn = estimateInputTokens(attemptReq);
+    const reqMaxOut = attemptReq.maxOutputTokens ?? 4096;
+
+    const scopeKeys = [
+      `account:${cand.connection.id}`,
+      `provider:${cand.providerId}`,
+      `model:${cand.providerId}/${cand.model}`,
+      'global:*',
+    ];
+    if (params.request.metadata.apiKeyId) scopeKeys.push(`apikey:${params.request.metadata.apiKeyId}`);
+    if (params.request.metadata.endpointId) scopeKeys.push(`endpoint:${params.request.metadata.endpointId}`);
+
+    const reservation = params.budget.reserve({
+      scopeKeys,
+      estInputTokens: estIn,
+      requestedMaxOutputTokens: reqMaxOut,
+    });
+
+    if (!reservation.granted) {
+      attempts.push({
+        ord: attempts.length + 1,
+        connectionId: cand.connection.id,
+        providerId: cand.providerId,
+        model: cand.model,
+        status: 'error',
+        errorClass: 'quota_exhausted',
+        errorMessage: reservation.blockedBy?.reason ?? 'Budget exceeded',
+        durationMs: 0,
+        continuation: isContinuation,
+      });
+      if (prevCandidate) {
+        params.eventBus?.emit({
+          type: 'request.failover',
+          requestId: params.request.metadata.requestId,
+          ts: Date.now(),
+          fromConnectionId: prevCandidate.connection.id,
+          fromProviderId: prevCandidate.providerId,
+          toConnectionId: cand.connection.id,
+          toProviderId: cand.providerId,
+          reason: reservation.blockedBy?.reason ?? 'budget',
+          midStream: isContinuation,
+        });
+      }
+      prevCandidate = cand;
+      continue;
+    }
+
+    const wasClamped =
+      reservation.clampedMaxOutputTokens != null &&
+      reservation.clampedMaxOutputTokens < reqMaxOut;
+    if (wasClamped) {
+      attemptReq = { ...attemptReq, maxOutputTokens: reservation.clampedMaxOutputTokens };
+    }
+
+    if (prevCandidate) {
+      params.eventBus?.emit({
+        type: 'request.failover',
+        requestId: params.request.metadata.requestId,
+        ts: Date.now(),
+        fromConnectionId: prevCandidate.connection.id,
+        fromProviderId: prevCandidate.providerId,
+        toConnectionId: cand.connection.id,
+        toProviderId: cand.providerId,
+        reason: isContinuation ? 'mid-stream continuation' : lastError?.errorClass ?? 'failover',
+        midStream: isContinuation,
+      });
+    }
+
+    const ctx: CallContext = {
+      connectionId: cand.connection.id,
+      providerId: cand.providerId,
+      credential: cand.connection.credential,
+      settings: cand.connection.settings,
+      signal: params.signal,
+      fetch: params.fetchImpl ?? globalThis.fetch,
+    };
+
+    const attemptStart = Date.now();
+    let attemptTtft: number | undefined;
+    let attemptFailed = false;
+    let attemptErr: Extract<IREvent, { type: 'error' }> | null = null;
+    let attemptUsage: IRUsage = { input: 0, output: 0 };
+    let finishReason: 'stop' | 'length' | 'tool_calls' | 'content_filter' = 'stop';
+    let trimmedFirstChunk = !isContinuation;
+    const toolBuffer = new AtomicToolBuffer();
+
+    try {
+      for await (const ev of mod.chat(attemptReq, ctx)) {
+        if (ev.type === 'error') {
+          attemptFailed = true;
+          attemptErr = ev;
+          lastError = ev;
+          toolBuffer.discardAll();
+          break;
+        }
+        if (ev.type === 'start') {
+          if (!emittedStart) {
+            emittedStart = true;
+            yield ev;
+          }
+          continue;
+        }
+        if (ev.type === 'text.delta') {
+          if (attemptTtft == null) {
+            attemptTtft = Date.now() - attemptStart;
+            params.planner.recordLatency(cand.connection.id, attemptTtft);
+          }
+          if (firstTokenAt == null) firstTokenAt = Date.now() - tStart;
+          let text = ev.text;
+          if (!trimmedFirstChunk) {
+            text = trimContinuationOverlap(accumulatedText, text);
+            trimmedFirstChunk = true;
+          }
+          if (text.length > 0) {
+            accumulatedText += text;
+            yield { ...ev, text };
+          }
+          continue;
+        }
+        if (ev.type === 'usage') {
+          attemptUsage = {
+            input: ev.usage.input || attemptUsage.input,
+            output: ev.usage.output || attemptUsage.output,
+          };
+          continue;
+        }
+        if (ev.type === 'finish') {
+          finishReason = ev.reason;
+          continue;
+        }
+        if (ev.type === 'tool.start' || ev.type === 'tool.delta' || ev.type === 'tool.end') {
+          if (attemptTtft == null) attemptTtft = Date.now() - attemptStart;
+          if (firstTokenAt == null) firstTokenAt = Date.now() - tStart;
+          if (params.continuationMode === 'full') {
+            for (const flushed of toolBuffer.push(ev)) {
+              yield flushed;
+            }
+          } else {
+            yield ev;
+          }
+          continue;
+        }
+        // reasoning.delta
+        if (attemptTtft == null) attemptTtft = Date.now() - attemptStart;
+        if (firstTokenAt == null) firstTokenAt = Date.now() - tStart;
+        yield ev;
+      }
+    } catch (e) {
+      toolBuffer.discardAll();
+      attemptFailed = true;
+      attemptErr = {
+        type: 'error',
+        errorClass: 'network',
+        message: e instanceof Error ? e.message : String(e),
+        retryable: true,
+      };
+      lastError = attemptErr;
+    }
+
+    const durationMs = Date.now() - attemptStart;
+    if (attemptFailed && attemptErr) {
+      if (attemptUsage.input > 0 || attemptUsage.output > 0) {
+        params.budget.commit(reservation.reservationId!, {
+          inputTokens: attemptUsage.input,
+          outputTokens: attemptUsage.output,
+        });
+        totalUsage.input += attemptUsage.input;
+        totalUsage.output += attemptUsage.output;
+      } else {
+        params.budget.release(reservation.reservationId!);
+      }
+      params.breakers.recordFailure(
+        cand.connection.id,
+        cand.model,
+        attemptErr.errorClass,
+        attemptErr.message,
+        attemptErr.retryAfterMs
+      );
+      attempts.push({
+        ord: attempts.length + 1,
+        connectionId: cand.connection.id,
+        providerId: cand.providerId,
+        model: cand.model,
+        status: 'error',
+        errorClass: attemptErr.errorClass,
+        errorMessage: attemptErr.message,
+        ttftMs: attemptTtft,
+        durationMs,
+        continuation: isContinuation,
+      });
+      prevCandidate = cand;
+      if (!attemptErr.retryable) {
+        yield attemptErr;
+        break;
+      }
+      continue;
+    }
+
+    // Attempt succeeded
+    const committedIn = attemptUsage.input || estIn;
+    const committedOut = attemptUsage.output || Math.max(1, Math.ceil(accumulatedText.length / 4));
+    params.budget.commit(reservation.reservationId!, {
+      inputTokens: committedIn,
+      outputTokens: committedOut,
+    });
+    totalUsage.input += committedIn;
+    totalUsage.output += committedOut;
+    params.breakers.recordSuccess(cand.connection.id, cand.model);
+    servedCandidate = cand;
+    if (params.request.metadata.sessionId) {
+      params.planner.pinSession(params.request.metadata.sessionId, cand.connection.id);
+    }
+
+    attempts.push({
+      ord: attempts.length + 1,
+      connectionId: cand.connection.id,
+      providerId: cand.providerId,
+      model: cand.model,
+      status: 'ok',
+      ttftMs: attemptTtft,
+      durationMs,
+      continuation: isContinuation,
+    });
+
+    // If we hit finish=length ONLY because hard-limit clamped max_tokens and another candidate exists, continue seamlessly!
+    const hasNextCandidate = idx + 1 < params.candidates.length;
+    if (wasClamped && finishReason === 'length' && hasNextCandidate && params.continuationMode !== 'off') {
+      prevCandidate = cand;
+      continue;
+    }
+
+    yield { type: 'usage', usage: totalUsage };
+    yield { type: 'finish', reason: finishReason };
+
+    const status = attempts.length > 1 ? 'failover_ok' : 'ok';
+    const summary: ExecutionSummary = {
+      servedProvider: servedCandidate.providerId,
+      servedConnectionId: servedCandidate.connection.id,
+      servedModel: servedCandidate.model,
+      usage: totalUsage,
+      ttftMs: firstTokenAt,
+      totalMs: Date.now() - tStart,
+      status,
+      errorClass: null,
+      attempts,
+    };
+    params.eventBus?.emit({
+      type: 'request.finish',
+      requestId: params.request.metadata.requestId,
+      ts: Date.now(),
+      endpointId: params.request.metadata.endpointId,
+      requestedModel: params.request.model,
+      servedProvider: summary.servedProvider,
+      servedConnectionId: summary.servedConnectionId,
+      servedModel: summary.servedModel,
+      inputTokens: totalUsage.input,
+      outputTokens: totalUsage.output,
+      savedTokens: 0,
+      ttftMs: summary.ttftMs,
+      totalMs: summary.totalMs,
+      status,
+    });
+    params.onSummary?.(summary);
+    return;
+  }
+
+  // All candidates failed
+  const finalErr = lastError ?? {
+    type: 'error' as const,
+    errorClass: 'server_error' as const,
+    message: 'All fallback candidates failed.',
+    status: 502,
+    retryable: false,
+  };
+  yield finalErr;
+
+  const summary: ExecutionSummary = {
+    servedProvider: servedCandidate?.providerId ?? null,
+    servedConnectionId: servedCandidate?.connection.id ?? null,
+    servedModel: servedCandidate?.model ?? null,
+    usage: totalUsage,
+    ttftMs: firstTokenAt,
+    totalMs: Date.now() - tStart,
+    status: 'error',
+    errorClass: finalErr.errorClass,
+    attempts,
+  };
+  params.eventBus?.emit({
+    type: 'request.finish',
+    requestId: params.request.metadata.requestId,
+    ts: Date.now(),
+    endpointId: params.request.metadata.endpointId,
+    requestedModel: params.request.model,
+    servedProvider: summary.servedProvider,
+    servedConnectionId: summary.servedConnectionId,
+    servedModel: summary.servedModel,
+    inputTokens: totalUsage.input,
+    outputTokens: totalUsage.output,
+    savedTokens: 0,
+    ttftMs: summary.ttftMs,
+    totalMs: summary.totalMs,
+    status: 'error',
+    errorClass: finalErr.errorClass,
+  });
+  params.onSummary?.(summary);
+}

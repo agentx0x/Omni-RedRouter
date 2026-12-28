@@ -1,0 +1,35 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { serve } from '@hono/node-server';
+import { createGatewayApp } from './app.ts';
+import { OmniRuntime } from './runtime.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const port = Number(process.env.PORT ?? 20128);
+const hostname = process.env.HOSTNAME ?? '127.0.0.1';
+const requireApiKey = process.env.REQUIRE_API_KEY === 'true' || (hostname !== '127.0.0.1' && hostname !== 'localhost');
+
+const runtime = new OmniRuntime();
+const dashboardDistDir = path.resolve(__dirname, '../../dashboard/dist');
+const app = createGatewayApp(runtime, { dashboardDistDir, requireApiKey });
+
+// Periodic log pruner (keep 14 days)
+const pruneTimer = setInterval(() => {
+  runtime.repos.pruneOldLogs(14 * 86400_000);
+}, 6 * 3600_000);
+pruneTimer.unref();
+
+serve({ fetch: app.fetch, port, hostname }, (info) => {
+  const memMb = Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10;
+  console.log(`\n  ◉ Omni-RedRouter v0.1.0`);
+  console.log(`  ├─ Dashboard : http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${info.port}`);
+  console.log(`  ├─ OpenAI API: http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${info.port}/v1`);
+  console.log(`  ├─ Claude API: http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${info.port}/v1/messages`);
+  console.log(`  ├─ Providers : ${runtime.registry.list().length} loaded (WorkBuddy + Inferway + 9Router pack)`);
+  console.log(`  └─ Memory RSS: ${memMb} MB\n`);
+});
+
+process.on('SIGINT', () => {
+  runtime.close();
+  process.exit(0);
+});

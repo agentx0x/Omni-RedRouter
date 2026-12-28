@@ -1,0 +1,10 @@
+# SSE-safe reverse proxy configuration for Omni-RedRouter
+router.yourdomain.com {
+    reverse_proxy 127.0.0.1:20128 {
+        flush_interval -1
+        transport http {
+            read_timeout 600s
+            write_timeout 600s
+        }
+    }
+}

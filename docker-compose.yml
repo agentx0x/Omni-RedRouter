@@ -1,0 +1,23 @@
+services:
+  omni-redrouter:
+    build: .
+    container_name: omni-redrouter
+    restart: unless-stopped
+    ports:
+      - "20128:20128"
+    volumes:
+      - omni_data:/data
+      - ./plugins:/data/plugins
+    environment:
+      PORT: "20128"
+      HOSTNAME: "0.0.0.0"
+      DATA_DIR: "/data"
+      PLUGINS_DIR: "/data/plugins"
+      REQUIRE_API_KEY: "true"
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+
+volumes:
+  omni_data:

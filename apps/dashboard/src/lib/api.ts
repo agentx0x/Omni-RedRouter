@@ -1,0 +1,183 @@
+import { useEffect, useState } from 'react';
+
+export interface OverviewData {
+  stats: {
+    requests: number;
+    errors: number;
+    failovers: number;
+    inputTokens: number;
+    outputTokens: number;
+    savedTokens: number;
+    costUsd: number;
+    estimatedListUsd: number;
+    avgTtftMs: number;
+  };
+  byProvider: Array<{ providerId: string; requests: number; tokens: number; costUsd: number; estimatedListUsd: number }>;
+  series: Array<{ minuteTs: number; requests: number; tokens: number; failovers: number }>;
+  connections: Array<{
+    id: string;
+    providerId: string;
+    label: string;
+    priority: number;
+    enabled: boolean;
+    status: string;
+    lastError: string | null;
+    utilization: number;
+    isDraining: boolean;
+    windows: Array<{
+      windowId: string;
+      kind: string;
+      unit: string;
+      used: number;
+      reserved: number;
+      limit: number;
+      utilization: number;
+      resetAt: number | null;
+      isDraining: boolean;
+    }>;
+  }>;
+  budgets: Array<{
+    id: string;
+    scopeKind: string;
+    scopeId: string;
+    mode: 'hard' | 'soft';
+    drainAt: number;
+    windows: Array<{ id: string; kind: string; unit: string; limit: number }>;
+    statuses: Array<{ windowId: string; used: number; reserved: number; limit: number; utilization: number }>;
+  }>;
+  openBreakers: Array<{ key: string; state: { lastErrorClass?: string; openUntil: number } }>;
+  recentLogs: Array<{
+    id: string;
+    ts: number;
+    requestedModel: string;
+    servedProvider: string | null;
+    servedModel: string | null;
+    inputTokens: number;
+    outputTokens: number;
+    savedTokens: number;
+    ttftMs: number | null;
+    totalMs: number;
+    status: 'ok' | 'failover_ok' | 'error';
+    errorClass: string | null;
+    attempts: Array<{
+      ord: number;
+      connectionId: string;
+      providerId: string;
+      model: string;
+      status: 'ok' | 'error';
+      errorClass?: string;
+      errorMessage?: string;
+      ttftMs?: number;
+      durationMs: number;
+      continuation?: boolean;
+    }>;
+  }>;
+  system: {
+    uptimeSec: number;
+    memoryRssMb: number;
+    providersCount: number;
+    combosCount: number;
+    endpointsCount: number;
+  };
+}
+
+export interface ProviderItem {
+  manifest: {
+    id: string;
+    name: string;
+    aliases?: string[];
+    description?: string;
+    tier: string;
+    category: string;
+    color?: string;
+    website?: string;
+    capabilities: string[];
+    authModes: string[];
+    authFields: Array<{
+      name: string;
+      label: string;
+      type: string;
+      required?: boolean;
+      default?: string | number | boolean;
+      placeholder?: string;
+      description?: string;
+      options?: Array<{ label: string; value: string }>;
+    }>;
+  };
+  source: string;
+  staticModels: Array<{ id: string; name?: string; free?: boolean }>;
+  accountsCount: number;
+  hasOAuth: boolean;
+  hasQuotaSync: boolean;
+}
+
+export async function apiFetch<T = unknown>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+export interface LiveFeedEvent {
+  type: string;
+  ts: number;
+  requestId?: string;
+  requestedModel?: string;
+  servedProvider?: string;
+  fromProviderId?: string;
+  toProviderId?: string;
+  reason?: string;
+  status?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+export function useLiveEvents(paused: boolean) {
+  const [events, setEvents] = useState<LiveFeedEvent[]>([]);
+  const [pulseCount, setPulseCount] = useState(0);
+  const [lastFailover, setLastFailover] = useState<LiveFeedEvent | null>(null);
+
+  useEffect(() => {
+    if (paused) return;
+    const es = new EventSource('/api/admin/events');
+    const push = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as LiveFeedEvent;
+        setEvents((prev) => [data, ...prev].slice(0, 40));
+        setPulseCount((c) => c + 1);
+        if (data.type === 'request.failover') setLastFailover(data);
+      } catch {
+        // ignore
+      }
+    };
+    es.addEventListener('request.start', push);
+    es.addEventListener('request.finish', push);
+    es.addEventListener('request.failover', push);
+    es.addEventListener('plugin.reloaded', push);
+    return () => es.close();
+  }, [paused]);
+
+  return { events, pulseCount, lastFailover };
+}
+
+export function formatCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+export function formatCountdown(resetAt: number | null): string {
+  if (!resetAt) return '—';
+  const diff = Math.max(0, resetAt - Date.now());
+  const mins = Math.floor(diff / 60_000);
+  const hrs = Math.floor(mins / 60);
+  const days = Math.floor(hrs / 24);
+  if (days > 0) return `${days}d ${hrs % 24}h`;
+  if (hrs > 0) return `${hrs}h ${mins % 60}m`;
+  return `${mins}m`;
+}

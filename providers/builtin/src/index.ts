@@ -1,0 +1,410 @@
+import { compileYamlProvider, type PluginRegistry } from '@omni/core';
+import {
+  anthropicCompatible,
+  defineProvider,
+  openAICompatible,
+  type ProviderModule,
+} from '@omni/provider-sdk';
+import { inferwayProvider } from '@omni/provider-inferway';
+import { generateWorkBuddyClientConfig, workbuddyProvider } from '@omni/provider-workbuddy';
+import { EXTENDED_YAML_PRESETS } from './extended-catalog.ts';
+export { generateWorkBuddyClientConfig };
+
+// --- Dedicated Built-in Modules ---
+
+const openaiProvider = defineProvider({
+  manifest: {
+    id: 'openai',
+    name: 'OpenAI',
+    aliases: ['oai'],
+    version: '1.0.0',
+    tier: 'cloud',
+    category: 'apikey',
+    color: '#10A37F',
+    website: 'https://platform.openai.com',
+    capabilities: ['chat', 'stream', 'tools', 'vision', 'reasoning', 'json_schema'],
+    authModes: ['apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'API Key', type: 'secret', required: true, placeholder: 'sk-...' },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.openai.com/v1' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'gpt-5.4', name: 'GPT-5.4', family: 'gpt-5', contextWindow: 256_000, pricing: { inputPerM: 2.5, outputPerM: 10 } },
+    { id: 'gpt-4o', name: 'GPT-4o', family: 'gpt-4o', contextWindow: 128_000, pricing: { inputPerM: 2.5, outputPerM: 10 } },
+    { id: 'gpt-4o-mini', name: 'GPT-4o Mini', family: 'gpt-4o-mini', contextWindow: 128_000, pricing: { inputPerM: 0.15, outputPerM: 0.6 } },
+  ],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.openai.com/v1') }),
+});
+
+const anthropicProvider = defineProvider({
+  manifest: {
+    id: 'anthropic',
+    name: 'Anthropic',
+    aliases: ['claude'],
+    version: '1.0.0',
+    tier: 'cloud',
+    category: 'apikey',
+    color: '#D97757',
+    website: 'https://console.anthropic.com',
+    capabilities: ['chat', 'stream', 'tools', 'vision', 'reasoning', 'prompt_cache'],
+    authModes: ['apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'Anthropic API Key', type: 'secret', required: true, placeholder: 'sk-ant-...' },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.anthropic.com/v1' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', family: 'claude-opus-4', contextWindow: 200_000, pricing: { inputPerM: 15, outputPerM: 75 } },
+    { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', family: 'claude-sonnet-4', contextWindow: 200_000, pricing: { inputPerM: 3, outputPerM: 15 } },
+    { id: 'claude-haiku-4-5-20251001', name: 'Claude Haiku 4.5', family: 'claude-haiku-4', contextWindow: 200_000, pricing: { inputPerM: 0.8, outputPerM: 4 } },
+  ],
+  ...anthropicCompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.anthropic.com/v1') }),
+});
+
+const geminiProvider = defineProvider({
+  manifest: {
+    id: 'gemini',
+    name: 'Google Gemini (AI Studio)',
+    aliases: ['google'],
+    version: '1.0.0',
+    tier: 'free',
+    category: 'freeTier',
+    color: '#4285F4',
+    website: 'https://aistudio.google.com',
+    capabilities: ['chat', 'stream', 'tools', 'vision', 'reasoning'],
+    authModes: ['apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'Gemini API Key', type: 'secret', required: true, placeholder: 'AIza...' },
+      { name: 'baseUrl', label: 'OpenAI-Compat Base URL', type: 'url', default: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', family: 'gemini-2.5-pro', contextWindow: 1_000_000, pricing: { inputPerM: 1.25, outputPerM: 10 } },
+    { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', family: 'gemini-2.5-flash', contextWindow: 1_000_000, free: true, pricing: { inputPerM: 0.15, outputPerM: 0.6 } },
+  ],
+  ...openAICompatible({
+    baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai'),
+  }),
+});
+
+const glmProvider = defineProvider({
+  manifest: {
+    id: 'glm',
+    name: 'Zai GLM Coding',
+    aliases: ['zai'],
+    version: '1.0.0',
+    tier: 'cheap',
+    category: 'oauth',
+    color: '#2563EB',
+    website: 'https://open.bigmodel.cn',
+    capabilities: ['chat', 'stream', 'tools', 'reasoning'],
+    authModes: ['apiKey', 'oauth-poll'],
+    authFields: [
+      { name: 'apiKey', label: 'Zai / BigModel API Key', type: 'secret', required: true },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.z.ai/api/coding/paas/v4' },
+    ],
+    defaultBudgets: [{ id: 'daily', kind: 'calendar', unit: 'tokens', limit: 5_000_000, calendarPeriod: 'day', resetTimeUtc: '02:00' }],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'glm-5.1', name: 'GLM-5.1', family: 'glm-5', contextWindow: 200_000, pricing: { inputPerM: 0.6, outputPerM: 0.6 } },
+    { id: 'glm-5', name: 'GLM-5', family: 'glm-5', contextWindow: 200_000, pricing: { inputPerM: 0.6, outputPerM: 0.6 } },
+    { id: 'glm-4.7', name: 'GLM-4.7', family: 'glm-4', contextWindow: 128_000, pricing: { inputPerM: 0.5, outputPerM: 0.5 } },
+  ],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.z.ai/api/coding/paas/v4') }),
+});
+
+const minimaxProvider = defineProvider({
+  manifest: {
+    id: 'minimax',
+    name: 'MiniMax Coding',
+    aliases: ['mm'],
+    version: '1.0.0',
+    tier: 'cheap',
+    category: 'apikey',
+    color: '#E11D48',
+    website: 'https://platform.minimaxi.com',
+    capabilities: ['chat', 'stream', 'tools', 'reasoning'],
+    authModes: ['apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'MiniMax API Key', type: 'secret', required: true },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.minimax.io/v1' },
+    ],
+    defaultBudgets: [{ id: 'rolling-5h', kind: 'rolling', unit: 'tokens', limit: 5_000_000, periodSeconds: 18_000 }],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'MiniMax-M2.7', name: 'MiniMax M2.7', family: 'minimax-m2', contextWindow: 200_000, pricing: { inputPerM: 0.2, outputPerM: 0.6 } },
+    { id: 'MiniMax-M2.5', name: 'MiniMax M2.5', family: 'minimax-m2', contextWindow: 200_000, pricing: { inputPerM: 0.2, outputPerM: 0.6 } },
+  ],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.minimax.io/v1') }),
+});
+
+const kimiProvider = defineProvider({
+  manifest: {
+    id: 'kimi',
+    name: 'Kimi (Moonshot AI)',
+    aliases: ['moonshot'],
+    version: '1.0.0',
+    tier: 'cheap',
+    category: 'oauth',
+    color: '#6366F1',
+    website: 'https://platform.moonshot.ai',
+    capabilities: ['chat', 'stream', 'tools', 'reasoning'],
+    authModes: ['apiKey', 'oauth-poll'],
+    authFields: [
+      { name: 'apiKey', label: 'Kimi API Key', type: 'secret', required: true },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.moonshot.ai/v1' },
+    ],
+    defaultBudgets: [{ id: 'monthly', kind: 'calendar', unit: 'tokens', limit: 10_000_000, calendarPeriod: 'month', resetTimeUtc: '00:00' }],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'kimi-k2.5', name: 'Kimi K2.5', family: 'kimi-k2', contextWindow: 256_000, pricing: { inputPerM: 0.6, outputPerM: 2.0 } },
+    { id: 'kimi-k2.5-thinking', name: 'Kimi K2.5 Thinking', family: 'kimi-k2', contextWindow: 256_000, pricing: { inputPerM: 0.6, outputPerM: 2.0 } },
+  ],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.moonshot.ai/v1') }),
+});
+
+const opencodeFreeProvider = defineProvider({
+  manifest: {
+    id: 'opencode',
+    name: 'OpenCode Free',
+    aliases: ['oc'],
+    version: '1.0.0',
+    description: 'No-auth free tier with automatic model discovery from opencode.ai/zen/v1.',
+    tier: 'free',
+    category: 'free',
+    color: '#14B8A6',
+    website: 'https://opencode.ai',
+    capabilities: ['chat', 'stream', 'tools'],
+    authModes: ['none'],
+    authFields: [
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://opencode.ai/zen/v1' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [{ id: 'opencode-free-auto', name: 'OpenCode Free (Auto)', free: true, pricing: { inputPerM: 0, outputPerM: 0 } }],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://opencode.ai/zen/v1') }),
+});
+
+const kiroProvider = defineProvider({
+  manifest: {
+    id: 'kiro',
+    name: 'Kiro AI',
+    aliases: ['kr'],
+    version: '1.0.0',
+    description: 'Kiro AI free/pro tier (Claude 4.5, GLM-5, MiniMax).',
+    tier: 'free',
+    category: 'free',
+    color: '#8B5CF6',
+    website: 'https://kiro.dev',
+    capabilities: ['chat', 'stream', 'tools'],
+    authModes: ['apiKey', 'oauth-poll'],
+    authFields: [
+      { name: 'apiKey', label: 'Access Token / API Key', type: 'secret', required: true },
+      { name: 'baseUrl', label: 'Gateway Base URL', type: 'url', default: 'https://api.kiro.dev/v1' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5 (Kiro)', family: 'claude-sonnet-4', free: true },
+    { id: 'glm-5', name: 'GLM-5 (Kiro)', family: 'glm-5', free: true },
+    { id: 'MiniMax-M2.5', name: 'MiniMax M2.5 (Kiro)', family: 'minimax-m2', free: true },
+  ],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.kiro.dev/v1') }),
+});
+
+const claudeCodeProvider = defineProvider({
+  manifest: {
+    id: 'claude-code',
+    name: 'Claude Code (Subscription)',
+    aliases: ['cc'],
+    version: '1.0.0',
+    tier: 'subscription',
+    category: 'oauth',
+    color: '#D97757',
+    website: 'https://claude.ai',
+    capabilities: ['chat', 'stream', 'tools', 'vision', 'reasoning', 'prompt_cache'],
+    authModes: ['oauth-pkce', 'apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'OAuth Token / Session Key', type: 'secret', required: true },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.anthropic.com/v1' },
+    ],
+    defaultBudgets: [
+      { id: 'rolling-5h', kind: 'rolling', unit: 'tokens', limit: 4_000_000, periodSeconds: 18_000 },
+      { id: 'weekly', kind: 'calendar', unit: 'tokens', limit: 40_000_000, calendarPeriod: 'week', resetTimeUtc: '00:00' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'claude-opus-4-6', name: 'Claude Opus 4.6 (CC)', family: 'claude-opus-4', contextWindow: 200_000 },
+    { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6 (CC)', family: 'claude-sonnet-4', contextWindow: 200_000 },
+  ],
+  ...anthropicCompatible({
+    baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.anthropic.com/v1'),
+    authHeader: 'Authorization',
+    authPrefix: 'Bearer ',
+  }),
+});
+
+const codexProvider = defineProvider({
+  manifest: {
+    id: 'codex',
+    name: 'OpenAI Codex (Subscription)',
+    aliases: ['cx'],
+    version: '1.0.0',
+    tier: 'subscription',
+    category: 'oauth',
+    color: '#10A37F',
+    website: 'https://chatgpt.com',
+    capabilities: ['chat', 'stream', 'tools', 'reasoning'],
+    authModes: ['oauth-pkce', 'apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'Codex OAuth Token', type: 'secret', required: true },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.openai.com/v1' },
+    ],
+    defaultBudgets: [
+      { id: 'rolling-5h', kind: 'rolling', unit: 'tokens', limit: 4_000_000, periodSeconds: 18_000 },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'gpt-5.4', name: 'GPT-5.4 (Codex)', family: 'gpt-5', contextWindow: 256_000 },
+    { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', family: 'gpt-5', contextWindow: 256_000 },
+  ],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.openai.com/v1') }),
+});
+
+const copilotProvider = defineProvider({
+  manifest: {
+    id: 'github-copilot',
+    name: 'GitHub Copilot',
+    aliases: ['gh', 'github'],
+    version: '1.0.0',
+    tier: 'subscription',
+    category: 'oauth',
+    color: '#6E7681',
+    website: 'https://github.com/features/copilot',
+    capabilities: ['chat', 'stream', 'tools'],
+    authModes: ['oauth-poll', 'apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'Copilot Token', type: 'secret', required: true },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.githubcopilot.com' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'claude-sonnet-4.6', name: 'Claude Sonnet 4.6 (Copilot)', family: 'claude-sonnet-4' },
+    { id: 'gpt-5.4', name: 'GPT-5.4 (Copilot)', family: 'gpt-5' },
+  ],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.githubcopilot.com') }),
+});
+
+const ollamaLocalProvider = defineProvider({
+  manifest: {
+    id: 'ollama-local',
+    name: 'Ollama Local',
+    aliases: ['ollama'],
+    version: '1.0.0',
+    tier: 'selfhosted',
+    category: 'selfhosted',
+    color: '#A1A1AA',
+    website: 'https://ollama.com',
+    capabilities: ['chat', 'stream', 'tools'],
+    authModes: ['none'],
+    authFields: [
+      { name: 'baseUrl', label: 'Ollama Base URL', type: 'url', required: true, default: 'http://127.0.0.1:11434/v1' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [{ id: 'qwen2.5-coder:32b', name: 'Qwen 2.5 Coder 32B (Local)', free: true }],
+  ...openAICompatible({
+    // Strict no cloud fallback for self-hosted providers
+    baseUrl: (ctx) => String(ctx.credential.baseUrl || ''),
+  }),
+});
+
+const selfhostedProvider = defineProvider({
+  manifest: {
+    id: 'selfhosted-openai',
+    name: 'Self-Hosted (vLLM / llama.cpp / LM Studio)',
+    aliases: ['local', 'vllm', 'llamacpp'],
+    version: '1.0.0',
+    description: 'Any local OpenAI-compatible server. Never falls back to cloud if baseUrl is missing.',
+    tier: 'selfhosted',
+    category: 'selfhosted',
+    color: '#71717A',
+    capabilities: ['chat', 'stream', 'tools'],
+    authModes: ['apiKey', 'none'],
+    authFields: [
+      { name: 'baseUrl', label: 'Server Base URL (include /v1)', type: 'url', required: true, placeholder: 'http://127.0.0.1:8080/v1' },
+      { name: 'apiKey', label: 'API Key (placeholder if none)', type: 'secret', required: false, default: 'local' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [],
+  ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || '') }),
+});
+
+// --- Level 1 Declarative YAML Preset Pack (9Router Cloud & Cheap API Providers) ---
+
+const YAML_PRESETS: string[] = [
+  `id: openrouter\nname: OpenRouter\naliases: [or]\nbaseUrl: https://openrouter.ai/api/v1\ntier: cloud\ncategory: freeTier\ncolor: "#6366F1"\nwebsite: https://openrouter.ai`,
+  `id: deepseek\nname: DeepSeek\naliases: [ds]\nbaseUrl: https://api.deepseek.com/v1\ntier: cheap\ncategory: apikey\ncolor: "#3B82F6"\nwebsite: https://platform.deepseek.com\nmodels:\n  - { id: deepseek-chat, contextWindow: 128000, pricing: { inputPerM: 0.27, outputPerM: 1.1 } }\n  - { id: deepseek-reasoner, contextWindow: 128000, pricing: { inputPerM: 0.55, outputPerM: 2.19 } }`,
+  `id: groq\nname: Groq\nbaseUrl: https://api.groq.com/openai/v1\ntier: free\ncategory: apikey\ncolor: "#F97316"\nwebsite: https://console.groq.com`,
+  `id: xai\nname: xAI (Grok)\naliases: [grok]\nbaseUrl: https://api.x.ai/v1\ntier: cloud\ncategory: apikey\ncolor: "#E4E4E7"\nwebsite: https://console.x.ai`,
+  `id: mistral\nname: Mistral AI\nbaseUrl: https://api.mistral.ai/v1\ntier: cloud\ncategory: apikey\ncolor: "#F59E0B"\nwebsite: https://console.mistral.ai`,
+  `id: perplexity\nname: Perplexity\naliases: [pplx]\nbaseUrl: https://api.perplexity.ai\ntier: cloud\ncategory: apikey\ncolor: "#06B6D4"\nwebsite: https://www.perplexity.ai`,
+  `id: together\nname: Together AI\nbaseUrl: https://api.together.xyz/v1\ntier: cloud\ncategory: apikey\ncolor: "#0EA5E9"\nwebsite: https://api.together.xyz`,
+  `id: fireworks\nname: Fireworks AI\nbaseUrl: https://api.fireworks.ai/inference/v1\ntier: cloud\ncategory: apikey\ncolor: "#A855F7"\nwebsite: https://fireworks.ai`,
+  `id: cerebras\nname: Cerebras\nbaseUrl: https://api.cerebras.ai/v1\ntier: free\ncategory: apikey\ncolor: "#EC4899"\nwebsite: https://cloud.cerebras.ai`,
+  `id: nvidia\nname: NVIDIA NIM\naliases: [nim]\nbaseUrl: https://integrate.api.nvidia.com/v1\ntier: free\ncategory: freeTier\ncolor: "#76B900"\nwebsite: https://build.nvidia.com`,
+  `id: siliconflow\nname: SiliconFlow\nbaseUrl: https://api.siliconflow.cn/v1\ntier: cheap\ncategory: apikey\ncolor: "#6366F1"\nwebsite: https://cloud.siliconflow.cn`,
+  `id: nebius\nname: Nebius AI\nbaseUrl: https://api.studio.nebius.ai/v1\ntier: cheap\ncategory: apikey\ncolor: "#38BDF8"\nwebsite: https://studio.nebius.ai`,
+  `id: chutes\nname: Chutes AI\nbaseUrl: https://llm.chutes.ai/v1\ntier: cheap\ncategory: apikey\ncolor: "#22C55E"\nwebsite: https://chutes.ai`,
+  `id: hyperbolic\nname: Hyperbolic\nbaseUrl: https://api.hyperbolic.xyz/v1\ntier: cheap\ncategory: apikey\ncolor: "#8B5CF6"\nwebsite: https://app.hyperbolic.xyz`,
+  `id: alicode-intl\nname: Alibaba Coding (Qwen)\naliases: [qwen, dashscope]\nbaseUrl: https://dashscope-intl.aliyuncs.com/compatible-mode/v1\ntier: cheap\ncategory: apikey\ncolor: "#FF6A00"\nwebsite: https://modelstudio.console.alibabacloud.com`,
+  `id: tencent\nname: Tencent Hunyuan\nbaseUrl: https://api.hunyuan.cloud.tencent.com/v1\ntier: cheap\ncategory: apikey\ncolor: "#0052D9"\nwebsite: https://cloud.tencent.com`,
+  `id: volcengine-ark\nname: Volcengine Ark (ByteDance)\naliases: [ark, doubao]\nbaseUrl: https://ark.cn-beijing.volces.com/api/v3\ntier: cheap\ncategory: apikey\ncolor: "#3B82F6"`,
+  `id: cloudflare-ai\nname: Cloudflare Workers AI\nbaseUrl: https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1\ntier: free\ncategory: freeTier\ncolor: "#F38020"`,
+  `id: vercel-ai-gateway\nname: Vercel AI Gateway\nbaseUrl: https://ai-gateway.vercel.sh/v1\ntier: cloud\ncategory: apikey\ncolor: "#E4E4E7"`,
+  `id: venice\nname: Venice AI\nbaseUrl: https://api.venice.ai/api/v1\ntier: cloud\ncategory: apikey\ncolor: "#EF4444"`,
+  `id: sambanova\nname: SambaNova\nbaseUrl: https://api.sambanova.ai/v1\ntier: free\ncategory: apikey\ncolor: "#F97316"`,
+  `id: huggingface\nname: HuggingFace Inference\naliases: [hf]\nbaseUrl: https://router.huggingface.co/v1\ntier: free\ncategory: apikey\ncolor: "#FFD21E"`,
+  `id: vertex\nname: Google Vertex AI\nbaseUrl: https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT/locations/us-central1/endpoints/openapi\ntier: free\ncategory: freeTier\ncolor: "#4285F4"`,
+];
+
+export function getBuiltinProviders(): ProviderModule[] {
+  const dedicated: ProviderModule[] = [
+    workbuddyProvider,
+    inferwayProvider,
+    openaiProvider,
+    anthropicProvider,
+    geminiProvider,
+    glmProvider,
+    minimaxProvider,
+    kimiProvider,
+    opencodeFreeProvider,
+    kiroProvider,
+    claudeCodeProvider,
+    codexProvider,
+    copilotProvider,
+    ollamaLocalProvider,
+    selfhostedProvider,
+  ];
+  const yamlCompiled = [...YAML_PRESETS, ...EXTENDED_YAML_PRESETS].map((y) => compileYamlProvider(y));
+  return [...dedicated, ...yamlCompiled];
+}
+
+export function registerBuiltinProviders(registry: PluginRegistry): number {
+  const all = getBuiltinProviders();
+  for (const mod of all) {
+    registry.register(mod);
+  }
+  return all.length;
+}
