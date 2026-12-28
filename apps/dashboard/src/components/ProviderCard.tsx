@@ -1,22 +1,21 @@
-import { useRef, useState, type MouseEvent } from 'react';
-import { motion } from 'motion/react';
-import { ExternalLink, Globe, KeyRound, Layers, Plus, ShieldCheck, Sparkles } from 'lucide-react';
+import { useState } from 'react';
+import { ExternalLink, Globe, KeyRound, Layers, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { ProviderItem } from '../lib/api';
 import { ProviderEmblem } from './ProviderEmblem';
 
 const VIBRANT_PALETTE = [
-  '#3b82f6', // electric blue
-  '#10b981', // emerald
-  '#f97316', // coral orange
-  '#a855f7', // vivid violet
-  '#ec4899', // hot pink
-  '#06b6d4', // neon cyan
-  '#f43f5e', // crimson rose
-  '#eab308', // amber gold
-  '#6366f1', // royal indigo
-  '#14b8a6', // bright teal
-  '#84cc16', // electric lime
-  '#0ea5e9', // sky blue
+  '#3b82f6',
+  '#10b981',
+  '#f97316',
+  '#a855f7',
+  '#ec4899',
+  '#06b6d4',
+  '#f43f5e',
+  '#eab308',
+  '#6366f1',
+  '#14b8a6',
+  '#84cc16',
+  '#0ea5e9',
 ];
 
 function resolveVibrantColor(provider: ProviderItem, index: number): string {
@@ -29,17 +28,17 @@ function resolveVibrantColor(provider: ProviderItem, index: number): string {
 
 function getTierBadgeClasses(tier: string): string {
   const t = tier.toLowerCase();
-  if (t === 'free') return 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300';
-  if (t === 'cheap') return 'border-sky-500/40 bg-sky-500/12 text-sky-300';
-  if (t === 'subscription') return 'border-indigo-500/40 bg-indigo-500/14 text-indigo-300';
-  if (t === 'local') return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300';
-  return 'border-amber-500/35 bg-amber-500/12 text-amber-300';
+  if (t === 'free') return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300';
+  if (t === 'cheap') return 'border-sky-500/35 bg-sky-500/10 text-sky-300';
+  if (t === 'subscription') return 'border-indigo-500/35 bg-indigo-500/10 text-indigo-300';
+  if (t === 'local') return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300';
+  return 'border-zinc-700 bg-zinc-800/70 text-zinc-300';
 }
 
 function getAuthLabel(provider: ProviderItem): string {
   if (provider.hasOAuth || provider.manifest.authModes.includes('oauth')) return 'OAuth';
-  if (provider.manifest.authModes.includes('none') || provider.manifest.authFields.length === 0) return 'No-Auth';
-  return 'API Key';
+  if (provider.manifest.authModes.includes('none') || provider.manifest.authFields.length === 0) return 'No auth';
+  return 'API key';
 }
 
 function getCleanDescription(provider: ProviderItem): string | null {
@@ -62,7 +61,6 @@ function resolveProviderWebsite(provider: ProviderItem): { url: string; host: st
     }
   }
 
-  // Fallback: derive clean website root from baseUrl authField default (skip local/placeholder hosts)
   const baseUrlField = provider.manifest.authFields.find((f) => f.name === 'baseUrl');
   const rawBase = typeof baseUrlField?.default === 'string' ? baseUrlField.default.trim() : '';
   if (!rawBase || rawBase.includes('YOUR_') || rawBase.includes('ACCOUNT_ID') || rawBase.includes('PROJECT')) {
@@ -99,10 +97,7 @@ export function ProviderCard({
   index: number;
   onConnect: () => void;
 }) {
-  const cardRef = useRef<HTMLDivElement | null>(null);
   const [hovered, setHovered] = useState(false);
-  const [mouse, setMouse] = useState({ x: 140, y: 80 });
-  const [ripples, setRipples] = useState<Array<{ id: number; x: number; y: number }>>([]);
 
   const accent = resolveVibrantColor(provider, index);
   const authLabel = getAuthLabel(provider);
@@ -111,68 +106,22 @@ export function ProviderCard({
   const modelCount = provider.staticModels.length;
   const isConnected = provider.accountsCount > 0;
 
-  const handleConnectClick = (e: MouseEvent<HTMLButtonElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const id = Date.now() + Math.random();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    setRipples((prev) => [...prev, { id, x, y }]);
-    window.setTimeout(() => {
-      setRipples((prev) => prev.filter((r) => r.id !== id));
-    }, 580);
-    onConnect();
-  };
-
   return (
-    <motion.div
-      ref={cardRef}
+    <div
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onMouseMove={(e) => {
-        const rect = cardRef.current?.getBoundingClientRect();
-        if (!rect) return;
-        setMouse({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-      }}
-      whileHover={{ y: -3 }}
-      transition={{ type: 'spring', duration: 0.28, bounce: 0 }}
-      style={{
-        borderColor: hovered
-          ? `${accent}88`
-          : isConnected
-            ? 'rgba(52, 211, 153, 0.28)'
-            : undefined,
-        boxShadow: hovered
-          ? `0 16px 38px -12px ${accent}52, inset 0 1px 0 ${accent}48`
-          : isConnected
-            ? '0 8px 24px -14px rgba(16, 185, 129, 0.28), inset 0 1px 0 rgba(110, 231, 183, 0.14)'
-            : undefined,
-      }}
-      className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border border-zinc-800/85 bg-gradient-to-b from-zinc-900/75 to-zinc-950/95 p-4.5 transition-[border-color,box-shadow] duration-200"
+      className={`flex flex-col justify-between rounded-xl border p-4 transition-colors ${
+        isConnected
+          ? 'border-emerald-500/35 bg-zinc-900/75 hover:border-emerald-500/55'
+          : 'border-zinc-800 bg-zinc-900/60 hover:border-zinc-700'
+      }`}
     >
-      {/* Unique per-provider cursor-tracking color glow */}
-      <div
-        className="pointer-events-none absolute -inset-px transition-opacity duration-200"
-        style={{
-          opacity: hovered ? 1 : 0,
-          background: `radial-gradient(280px circle at ${mouse.x}px ${mouse.y}px, ${accent}28, transparent 72%)`,
-        }}
-      />
-
-      {/* Animated colored top accent bar */}
-      <div
-        className="pointer-events-none absolute inset-x-0 top-0 h-[2px] transition-all duration-300"
-        style={{
-          opacity: hovered ? 1 : isConnected ? 0.55 : 0.22,
-          background: `linear-gradient(90deg, transparent, ${isConnected && !hovered ? '#34d399' : accent}, transparent)`,
-        }}
-      />
-
-      <div className="relative z-10">
+      <div>
         <div className="flex items-start justify-between gap-2.5">
           <div className="flex min-w-0 items-center gap-3">
             <ProviderEmblem providerId={provider.manifest.id} accent={accent} hovered={hovered} />
             <div className="min-w-0">
-              <div className="truncate text-[15px] font-semibold tracking-tight text-zinc-100">
+              <div className="truncate text-sm font-semibold tracking-tight text-zinc-100">
                 {provider.manifest.name}
               </div>
               <div className="font-mono text-[11px] text-zinc-500">{provider.manifest.id}</div>
@@ -180,33 +129,32 @@ export function ProviderCard({
           </div>
 
           <span
-            className={`shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide transition-colors duration-200 ${getTierBadgeClasses(provider.manifest.tier)}`}
+            className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium capitalize ${getTierBadgeClasses(provider.manifest.tier)}`}
           >
             {provider.manifest.tier}
           </span>
         </div>
 
-        {/* Metadata chips */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 rounded-md border border-zinc-800/90 bg-zinc-900/80 px-2 py-0.5 font-mono text-[10px] text-zinc-400">
-            <KeyRound className="h-2.5 w-2.5 text-zinc-500" />
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-zinc-400">
+          <span className="inline-flex items-center gap-1">
+            <KeyRound className="h-3 w-3 text-zinc-500" />
             {authLabel}
           </span>
           {modelCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-zinc-800/90 bg-zinc-900/80 px-2 py-0.5 font-mono text-[10px] text-zinc-400">
-              <Layers className="h-2.5 w-2.5 text-zinc-500" />
+            <span className="inline-flex items-center gap-1">
+              <Layers className="h-3 w-3 text-zinc-500" />
               {modelCount} {modelCount === 1 ? 'model' : 'models'}
             </span>
           )}
           {provider.hasQuotaSync && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 font-mono text-[10px] text-rose-300">
-              <Sparkles className="h-2.5 w-2.5" />
-              Quota Sync
+            <span className="inline-flex items-center gap-1 text-emerald-300">
+              <RefreshCw className="h-3 w-3" />
+              Quota sync
             </span>
           )}
           {provider.source !== 'builtin' && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-300">
-              <ShieldCheck className="h-2.5 w-2.5" />
+            <span className="inline-flex items-center gap-1 text-amber-300">
+              <ShieldCheck className="h-3 w-3" />
               {provider.source}
             </span>
           )}
@@ -217,77 +165,46 @@ export function ProviderCard({
               rel="noopener noreferrer"
               onClick={(e) => e.stopPropagation()}
               title={`Open ${website.url}`}
-              className="group/link inline-flex max-w-[180px] items-center gap-1 rounded-md border border-zinc-800/90 bg-zinc-900/80 px-2 py-0.5 font-mono text-[10px] text-zinc-300 transition-all duration-200 hover:border-red-500/50 hover:bg-red-500/10 hover:text-zinc-50"
+              className="inline-flex max-w-[170px] items-center gap-1 text-zinc-300 transition-colors hover:text-red-400"
             >
-              <Globe className="h-2.5 w-2.5 shrink-0 text-zinc-500 transition-colors group-hover/link:text-red-400" />
+              <Globe className="h-3 w-3 shrink-0 text-zinc-500" />
               <span className="truncate">{website.host}</span>
-              <ExternalLink className="h-2.5 w-2.5 shrink-0 text-zinc-500 transition-transform duration-200 group-hover/link:-translate-y-0.5 group-hover/link:translate-x-0.5 group-hover/link:text-red-300" />
+              <ExternalLink className="h-2.5 w-2.5 shrink-0 text-zinc-500" />
             </a>
           )}
         </div>
 
         {cleanDescription && (
-          <p className="mt-2.5 line-clamp-2 text-[12.5px] leading-relaxed text-zinc-400">
+          <p className="mt-2.5 line-clamp-2 text-xs leading-relaxed text-zinc-400">
             {cleanDescription}
           </p>
         )}
       </div>
 
-      <div className="relative z-10 mt-4 flex items-center justify-between border-t border-zinc-800/70 pt-3">
-        <div className="flex items-center gap-2 font-mono text-xs text-zinc-500">
+      <div className="mt-4 flex items-center justify-between border-t border-zinc-800/80 pt-3">
+        <div className="text-xs">
           {isConnected ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
-              {provider.accountsCount} active
+            <span className="font-medium text-emerald-400">
+              {provider.accountsCount} connected
             </span>
           ) : (
-            <span>0 acct · {provider.source}</span>
+            <span className="text-zinc-500">Not connected</span>
           )}
         </div>
 
-        <motion.button
+        <button
           type="button"
-          onClick={handleConnectClick}
-          whileHover={{ y: -1, scale: 1.03 }}
-          whileTap={{ scale: 0.94 }}
-          transition={{ type: 'spring', stiffness: 460, damping: 24 }}
-          style={
-            hovered
-              ? {
-                  background: `linear-gradient(135deg, ${accent}32, rgba(244, 63, 94, 0.24))`,
-                  borderColor: `${accent}99`,
-                  boxShadow: `0 6px 20px -6px ${accent}75, inset 0 1px 0 rgba(255,255,255,0.22)`,
-                }
-              : undefined
-          }
-          className={`group/btn relative inline-flex items-center gap-1.5 overflow-hidden rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors duration-200 ${
-            hovered
-              ? 'text-zinc-50'
-              : isConnected
-                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
-                : 'border-zinc-700/80 bg-zinc-800/90 text-zinc-100'
+          onClick={onConnect}
+          className={`omni-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+            isConnected
+              ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/20'
+              : 'border-zinc-700 bg-zinc-800 text-zinc-100 hover:border-zinc-600 hover:bg-zinc-700'
           }`}
         >
-          {/* Hover diagonal glossy sheen */}
-          <span className="connect-btn-sheen pointer-events-none absolute inset-y-0 left-0 w-1/2" />
-
-          {/* Click radial light ripple */}
-          {ripples.map((r) => (
-            <span
-              key={r.id}
-              className="connect-btn-ripple pointer-events-none absolute h-8 w-8 rounded-full"
-              style={{
-                left: r.x,
-                top: r.y,
-                background: `radial-gradient(circle, rgba(255,255,255,0.75) 0%, ${accent}66 55%, transparent 75%)`,
-              }}
-            />
-          ))}
-
-          <Plus className="relative z-10 h-3.5 w-3.5 transition-transform duration-300 ease-out group-hover/btn:rotate-90" />
-          <span className="relative z-10">{isConnected ? 'Add Acct' : 'Connect'}</span>
-        </motion.button>
+          <Plus className="h-3.5 w-3.5" />
+          <span>{isConnected ? 'Add account' : 'Connect'}</span>
+        </button>
       </div>
-    </motion.div>
+    </div>
   );
 }

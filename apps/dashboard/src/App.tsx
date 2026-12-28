@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import {
   Activity,
   ChevronDown,
+  Code2,
   Cpu,
   Gauge,
   GitBranch,
@@ -13,16 +14,15 @@ import {
   Layers,
   LayoutDashboard,
   Menu,
+  Monitor,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Search,
-  Send,
   Server,
   Settings,
   ShieldAlert,
-  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -38,7 +38,8 @@ import {
 import { QuotaRing, SpotlightKpiCard } from './components/MotionWidgets';
 import { TrafficRiver } from './components/TrafficRiver';
 import { RouteFlowBuilder } from './components/RouteFlowBuilder';
-import { TranslatorWorkbench } from './components/TranslatorWorkbench';
+import { TranslatorWorkbench, type PlaygroundHandoff, type TranslatorHandoff } from './components/TranslatorWorkbench';
+import { PlaygroundView } from './components/PlaygroundView';
 import { SettingsView } from './components/SettingsView';
 import { ProviderCard } from './components/ProviderCard';
 import { ConnectedAccountCard } from './components/ConnectedAccountCard';
@@ -50,45 +51,62 @@ type NavTab = 'overview' | 'providers' | 'combos' | 'endpoints' | 'budgets' | 't
 
 const NAV_GROUPS: Array<{
   section: string;
-  items: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard; desc: string }>;
+  items: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }>;
 }> = [
   {
-    section: 'Command',
+    section: 'Routing',
     items: [
-      { id: 'overview', label: 'Overview', icon: LayoutDashboard, desc: 'Live traffic & quotas' },
-      { id: 'providers', label: 'Providers & Plugins', icon: Cpu, desc: '100+ modules & accounts' },
-      { id: 'combos', label: 'Routes & Combos', icon: GitBranch, desc: 'Fallback playlists' },
+      { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+      { id: 'providers', label: 'Providers & Plugins', icon: Cpu },
+      { id: 'combos', label: 'Routes & Combos', icon: GitBranch },
     ],
   },
   {
-    section: 'APIs & Guards',
+    section: 'APIs & Limits',
     items: [
-      { id: 'endpoints', label: 'Endpoints & Keys', icon: KeyRound, desc: 'Custom APIs & snippets' },
-      { id: 'budgets', label: 'Token Limits', icon: Gauge, desc: 'Hard & soft budgets' },
+      { id: 'endpoints', label: 'Endpoints & Keys', icon: KeyRound },
+      { id: 'budgets', label: 'Token Limits', icon: Gauge },
     ],
   },
   {
     section: 'Workbench',
     items: [
-      { id: 'translator', label: 'Translator IR', icon: Layers, desc: 'Format debugger' },
-      { id: 'playground', label: 'Playground', icon: Terminal, desc: 'Test live streams' },
-      { id: 'settings', label: 'Settings & Ops', icon: Settings, desc: 'RBAC, alerts & MCP' },
+      { id: 'translator', label: 'Translator IR', icon: Layers },
+      { id: 'playground', label: 'Playground', icon: Terminal },
+      { id: 'settings', label: 'Settings & Ops', icon: Settings },
     ],
   },
 ];
 
 const NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
+const VALID_TABS = new Set<NavTab>(NAV_ITEMS.map((i) => i.id));
+
+function readInitialTab(): NavTab {
+  if (typeof window === 'undefined') return 'overview';
+  const param = new URLSearchParams(window.location.search).get('tab') as NavTab | null;
+  return param && VALID_TABS.has(param) ? param : 'overview';
+}
 
 export default function App() {
   const qc = useQueryClient();
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
-  const [tab, setTab] = useState<NavTab>('overview');
+  const [tab, setTab] = useState<NavTab>(readInitialTab);
   const [paused, setPaused] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
+  const [translatorHandoff, setTranslatorHandoff] = useState<TranslatorHandoff | null>(null);
+  const [playgroundHandoff, setPlaygroundHandoff] = useState<PlaygroundHandoff | null>(null);
 
   const { pulseCount, lastFailover } = useLiveEvents(paused);
+
+  // Sync active tab with URL query param so views are shareable and survive refresh
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (tab === 'overview') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', tab);
+    window.history.replaceState(null, '', url.toString());
+  }, [tab]);
 
   // ⌘K / Ctrl+K shortcut (instant, zero animation)
   useEffect(() => {
@@ -147,21 +165,15 @@ export default function App() {
 
   const renderSidebarContent = (isDrawer: boolean) => (
     <>
-      {/* Subtle top crimson atmospheric glow */}
-      <div className="pointer-events-none absolute -left-10 -top-12 h-40 w-44 rounded-full bg-red-500/15 blur-3xl" />
-
       {/* Brand Header */}
-      <div className="relative z-10 mb-5 flex items-center justify-between rounded-2xl border border-zinc-800/80 bg-zinc-900/55 px-3 py-2.5 shadow-inner">
+      <div className="mb-5 flex items-center justify-between px-2 py-1">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-red-500/25 to-red-600/10 text-red-400 ring-1 ring-red-500/45 shadow-[0_0_18px_rgba(239,68,68,0.28)]">
-            <Zap className="h-4.5 w-4.5" />
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-600/15 text-red-500 ring-1 ring-red-500/30">
+            <Zap className="h-4 w-4" />
           </div>
           <div className="min-w-0">
-            <div className="truncate text-[15px] font-bold tracking-tight text-zinc-50">Omni-RedRouter</div>
-            <div className="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#10b981]" />
-              <span>v0.1 · online</span>
-            </div>
+            <div className="truncate text-sm font-semibold tracking-tight text-zinc-50">Omni-RedRouter</div>
+            <div className="font-mono text-[11px] text-zinc-500">v0.1.0</div>
           </div>
         </div>
         {isDrawer && (
@@ -176,11 +188,11 @@ export default function App() {
         )}
       </div>
 
-      {/* Grouped Animated Navigation */}
-      <nav className="relative z-10 flex flex-1 flex-col gap-4 overflow-y-auto pr-0.5">
+      {/* Grouped Navigation */}
+      <nav className="flex flex-1 flex-col gap-5 overflow-y-auto pr-0.5">
         {NAV_GROUPS.map((group) => (
-          <div key={group.section} className="space-y-1">
-            <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+          <div key={group.section} className="space-y-0.5">
+            <div className="px-2.5 pb-1 text-xs font-medium text-zinc-500">
               {group.section}
             </div>
             {group.items.map((item) => {
@@ -201,41 +213,16 @@ export default function App() {
                     setTab(item.id);
                     if (isDrawer) setMobileNavOpen(false);
                   }}
-                  className={`omni-press group relative flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors ${
-                    active ? 'text-zinc-50' : 'text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-100'
+                  className={`omni-press relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium transition-colors ${
+                    active
+                      ? 'bg-red-500/12 text-zinc-50'
+                      : 'text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-100'
                   }`}
                 >
-                  {active && (
-                    <motion.div
-                      layoutId={isDrawer ? 'sidebar-active-pill-drawer' : 'sidebar-active-pill'}
-                      transition={{ type: 'spring', duration: 0.35, bounce: 0 }}
-                      className="absolute inset-0 rounded-xl border border-red-500/40 bg-gradient-to-r from-red-500/20 via-red-500/10 to-transparent shadow-[0_6px_20px_-8px_rgba(239,68,68,0.45)]"
-                    />
-                  )}
-
-                  <span
-                    className={`relative z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
-                      active
-                        ? 'border-red-500/40 bg-red-500/20 text-red-300'
-                        : 'border-zinc-800/80 bg-zinc-900/80 text-zinc-400 group-hover:border-zinc-700 group-hover:text-zinc-200'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                  </span>
-
-                  <div className="relative z-10 min-w-0 flex-1">
-                    <div className="truncate text-[13.5px] font-medium leading-tight">{item.label}</div>
-                    <div className={`truncate text-[10.5px] leading-tight ${active ? 'text-red-300' : 'text-zinc-500'}`}>
-                      {item.desc}
-                    </div>
-                  </div>
-
+                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-red-400' : 'text-zinc-500'}`} />
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
                   {badge && (
-                    <span
-                      className={`relative z-10 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                        active ? 'bg-red-500/25 text-red-200' : 'bg-zinc-800/90 text-zinc-400'
-                      }`}
-                    >
+                    <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
                       {badge}
                     </span>
                   )}
@@ -246,23 +233,19 @@ export default function App() {
         ))}
       </nav>
 
-      {/* System Telemetry Footer */}
-      <div className="relative z-10 mt-3 rounded-2xl border border-zinc-800/85 bg-zinc-900/60 p-3 text-xs text-zinc-400">
-        <div className="flex items-center justify-between">
-          <span className="flex items-center gap-1.5 font-medium text-zinc-300">
-            <Server className="h-3.5 w-3.5 text-emerald-400" /> Server RAM
+      {/* Compact Runtime Footer */}
+      <div className="mt-3 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
+        <div className="flex items-center justify-between px-1">
+          <span className="inline-flex items-center gap-1.5 text-zinc-400">
+            <Server className="h-3.5 w-3.5 text-zinc-500" /> RAM
           </span>
-          <span className="tabular-nums font-mono font-semibold text-zinc-100">{ov?.system.memoryRssMb ?? '—'} MB</span>
+          <span className="tabular-nums font-mono text-zinc-200">{ov?.system.memoryRssMb ?? '—'} MB</span>
         </div>
-        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-800">
+        <div className="mt-2 h-1 overflow-hidden rounded-full bg-zinc-800">
           <div
-            className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-red-500 transition-all duration-500"
+            className="h-full rounded-full bg-emerald-500 transition-all duration-500"
             style={{ width: `${Math.min(100, Math.round(((ov?.system.memoryRssMb ?? 64) / 256) * 100))}%` }}
           />
-        </div>
-        <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-500">
-          <span>{ov?.system.providersCount ?? 0} providers loaded</span>
-          <span className="font-mono text-zinc-400">⌘K</span>
         </div>
       </div>
     </>
@@ -270,8 +253,8 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen overflow-x-clip text-zinc-100">
-      {/* Desktop Obsidian Glass Sidebar (lg and up) */}
-      <aside className="relative sticky top-0 hidden h-screen w-64 shrink-0 flex-col overflow-hidden border-r border-zinc-800/80 bg-gradient-to-b from-zinc-950 via-[#0b0b0f] to-zinc-950 px-3.5 py-4 lg:flex">
+      {/* Desktop Sidebar (lg and up) */}
+      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950 px-3 py-4 lg:flex">
         {renderSidebarContent(false)}
       </aside>
 
@@ -292,7 +275,7 @@ export default function App() {
               exit={{ x: -280 }}
               transition={{ type: 'spring', duration: 0.32, bounce: 0 }}
               onClick={(e) => e.stopPropagation()}
-              className="relative flex h-full w-72 max-w-[84vw] flex-col overflow-hidden border-r border-zinc-800/90 bg-gradient-to-b from-zinc-950 via-[#0b0b0f] to-zinc-950 px-3.5 py-4 shadow-2xl"
+              className="relative flex h-full w-64 max-w-[84vw] flex-col border-r border-zinc-800 bg-zinc-950 px-3 py-4 shadow-xl"
             >
               {renderSidebarContent(true)}
             </motion.aside>
@@ -366,39 +349,31 @@ export default function App() {
         <main className="mx-auto w-full max-w-7xl flex-1 p-3.5 sm:p-5 lg:p-6">
           {tab === 'overview' && (
             <div className="space-y-4">
-              {/* Row 1: One-Glance Spotlight KPI Strip */}
+              {/* Row 1: Key Metrics (24h) */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <SpotlightKpiCard
                   title="Tokens (24h)"
                   value={formatCompact(totalTokens)}
-                  sub={`${ov?.stats.requests ?? 0} reqs · RTK saved ${formatCompact(ov?.stats.savedTokens ?? 0)}`}
+                  sub={`${ov?.stats.requests ?? 0} requests, ${formatCompact(ov?.stats.savedTokens ?? 0)} saved by RTK`}
                   accent="text-zinc-100"
-                  sparkColor="#ef4444"
-                  sparkPoints={[14, 22, 19, 32, 29, 44, 38, 55]}
                 />
                 <SpotlightKpiCard
-                  title="Est. Saved"
+                  title="Estimated saved"
                   value={`$${savedUsd.toFixed(2)}`}
-                  sub={`Actual: $${(ov?.stats.costUsd ?? 0).toFixed(2)} · Free/Sub routing`}
+                  sub={`Actual spend $${(ov?.stats.costUsd ?? 0).toFixed(2)}`}
                   accent="text-emerald-400"
-                  sparkColor="#10b981"
-                  sparkPoints={[10, 15, 20, 24, 32, 36, 48, 60]}
                 />
                 <SpotlightKpiCard
-                  title="Avg TTFT · Success"
+                  title="Average TTFT"
                   value={`${ov?.stats.avgTtftMs ?? 0}ms`}
-                  sub={`${successRate}% success · ${ov?.openBreakers.length ?? 0} open breakers`}
+                  sub={`${successRate}% success, ${ov?.openBreakers.length ?? 0} open breakers`}
                   accent="text-sky-400"
-                  sparkColor="#38bdf8"
-                  sparkPoints={[42, 38, 35, 33, 30, 28, 29, 25]}
                 />
                 <SpotlightKpiCard
-                  title="Seamless Failovers"
+                  title="Failovers"
                   value={String(ov?.stats.failovers ?? 0)}
-                  sub="Zero dropped tasks · L0/L1/L2 active"
+                  sub="L0/L1/L2 stream failover"
                   accent="text-red-400"
-                  sparkColor="#f59e0b"
-                  sparkPoints={[4, 8, 5, 12, 9, 14, 11, 18]}
                 />
               </div>
 
@@ -420,20 +395,20 @@ export default function App() {
                   />
                 </div>
 
-                <div className="rounded-2xl border border-zinc-800/90 bg-gradient-to-b from-zinc-900/80 to-zinc-950/90 p-4 shadow-[0_12px_40px_-12px_rgba(0,0,0,0.75)] lg:col-span-4">
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 lg:col-span-4">
                   <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Account Quota Rings</h3>
+                    <h3 className="text-sm font-semibold text-zinc-100">Account quotas</h3>
                     <button
                       onClick={() => setTab('providers')}
                       className="text-xs font-medium text-red-400 hover:text-red-300"
                     >
-                      + Add Account
+                      Add account
                     </button>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-1">
                     {(ov?.connections ?? []).length === 0 ? (
                       <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
-                        No accounts yet. Add <strong>WorkBuddy</strong> or <strong>Inferway</strong> in Providers to start routing.
+                        Connect an account in Providers to monitor live quota usage.
                       </div>
                     ) : (
                       ov!.connections.slice(0, 4).map((c) => (
@@ -454,12 +429,12 @@ export default function App() {
 
               {/* Row 3: Live Request Stream + Budgets */}
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4 lg:col-span-7">
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 lg:col-span-7">
                   <div className="mb-3 flex items-center justify-between">
-                    <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                      <Activity className="h-3.5 w-3.5 text-red-400" /> Live Request Feed
+                    <h3 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-100">
+                      <Activity className="h-4 w-4 text-zinc-400" /> Recent requests
                     </h3>
-                    <span className="text-[11px] text-zinc-500">Click any row for Attempt Waterfall</span>
+                    <span className="text-xs text-zinc-500">Select a row for attempt details</span>
                   </div>
                   <div className="divide-y divide-zinc-800/70">
                     {(ov?.recentLogs ?? []).length === 0 ? (
@@ -499,10 +474,10 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4 lg:col-span-5">
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 lg:col-span-5">
                   <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Hard Token Limits & Health</h3>
-                    <button onClick={() => setTab('budgets')} className="text-xs text-red-400 hover:text-red-300">
+                    <h3 className="text-sm font-semibold text-zinc-100">Token limits</h3>
+                    <button onClick={() => setTab('budgets')} className="text-xs font-medium text-red-400 hover:text-red-300">
                       Manage
                     </button>
                   </div>
@@ -593,9 +568,31 @@ export default function App() {
             />
           )}
 
-          {tab === 'translator' && <TranslatorWorkbench />}
+          {tab === 'translator' && (
+            <TranslatorWorkbench
+              initialHandoff={translatorHandoff}
+              onConsumeHandoff={() => setTranslatorHandoff(null)}
+              onOpenInPlayground={(handoff) => {
+                setPlaygroundHandoff(handoff);
+                setTab('playground');
+              }}
+            />
+          )}
 
-          {tab === 'playground' && <PlaygroundView combos={combosQ.data?.combos ?? []} />}
+          {tab === 'playground' && (
+            <PlaygroundView
+              combos={combosQ.data?.combos ?? []}
+              providers={providersQ.data?.providers ?? []}
+              connections={ov?.connections ?? []}
+              endpoints={endpointsQ.data?.endpoints ?? []}
+              initialHandoff={playgroundHandoff}
+              onConsumeHandoff={() => setPlaygroundHandoff(null)}
+              onOpenInTranslator={(handoff) => {
+                setTranslatorHandoff(handoff);
+                setTab('translator');
+              }}
+            />
+          )}
 
           {tab === 'settings' && <SettingsView />}
         </main>
@@ -624,12 +621,26 @@ export default function App() {
                   <h3 className="text-sm font-semibold text-zinc-100">Request Attempt Waterfall</h3>
                   <p className="font-mono text-[11px] text-zinc-500">{selectedLog.id}</p>
                 </div>
-                <button
-                  onClick={() => setSelectedLogId(null)}
-                  className="rounded-lg border border-zinc-800 px-2 py-1 text-xs text-zinc-400 hover:text-zinc-200"
-                >
-                  Close
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlaygroundHandoff({ model: selectedLog.requestedModel });
+                      setSelectedLogId(null);
+                      setTab('playground');
+                      toast.success(`Loaded ${selectedLog.requestedModel} into Playground`);
+                    }}
+                    className="omni-press inline-flex items-center gap-1 rounded-lg border border-red-500/45 bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/25"
+                  >
+                    <Terminal className="h-3 w-3" /> Replay
+                  </button>
+                  <button
+                    onClick={() => setSelectedLogId(null)}
+                    className="rounded-lg border border-zinc-800 px-2 py-1 text-xs text-zinc-400 hover:text-zinc-200"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
               <div className="space-y-3">
                 {selectedLog.attempts.map((a) => (
@@ -699,7 +710,7 @@ export default function App() {
                     }}
                     className="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-xs text-zinc-300 aria-selected:bg-red-500/15 aria-selected:text-red-200"
                   >
-                    <Sparkles className="h-4 w-4 text-red-400" />
+                    <Monitor className="h-4 w-4 text-zinc-400" />
                     Theme: Switch to {m}
                   </Command.Item>
                 ))}
@@ -887,9 +898,9 @@ function ProvidersView({
             <button
               type="button"
               onClick={() => setYamlModal(true)}
-              className="omni-press inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white shadow-[0_6px_20px_-6px_rgba(220,38,38,0.7)] hover:bg-red-500"
+              className="omni-press inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white hover:bg-red-500"
             >
-              <Plus className="h-3.5 w-3.5" /> Add Custom YAML Provider
+              <Plus className="h-3.5 w-3.5" /> Add YAML provider
             </button>
           </div>
         </div>
@@ -915,10 +926,10 @@ function ProvidersView({
                   key={f.id}
                   type="button"
                   onClick={() => setTierFilter(f.id)}
-                  className={`omni-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-all duration-200 ${
+                  className={`omni-press inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
                     active
-                      ? 'border-red-500/60 bg-red-500/15 text-red-200 shadow-[0_0_16px_-4px_rgba(239,68,68,0.45)]'
-                      : 'border-zinc-800/90 bg-zinc-900/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                      ? 'border-red-500/50 bg-red-500/12 text-red-200'
+                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
                   }`}
                 >
                   <span>{f.label}</span>
@@ -1151,7 +1162,7 @@ function ProvidersView({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950 p-5">
             <h3 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-100">
-              <Sparkles className="h-4 w-4 text-red-400" /> Add Modular YAML Provider (Hot-Loaded)
+              <Code2 className="h-4 w-4 text-red-400" /> Add YAML provider
             </h3>
             <textarea
               rows={11}
@@ -1484,82 +1495,6 @@ function CombosView({
           )}
         </div>
       </div>
-    </div>
-  );
-}
-
-function PlaygroundView({ combos }: { combos: Array<{ name: string }> }) {
-  const [model, setModel] = useState(combos[0] ? `combo/${combos[0].name}` : 'inferway/inferway/qwen4-35b-a3b-uncensored');
-  const [prompt, setPrompt] = useState('Write a 3-line TypeScript function to debounce a callback.');
-  const [output, setOutput] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  const send = async () => {
-    setLoading(true);
-    setOutput('');
-    try {
-      const res = await fetch('/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, stream: true, messages: [{ role: 'user', content: prompt }] }),
-      });
-      if (!res.ok || !res.body) {
-        setOutput(await res.text());
-        return;
-      }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const l of lines) {
-          if (!l.startsWith('data:')) continue;
-          const d = l.slice(5).trim();
-          if (d === '[DONE]') continue;
-          try {
-            const j = JSON.parse(d) as { choices?: Array<{ delta?: { content?: string } }>; error?: { message?: string } };
-            if (j.error?.message) setOutput((o) => o + `\n[Error: ${j.error!.message}]`);
-            const c = j.choices?.[0]?.delta?.content;
-            if (c) setOutput((o) => o + c);
-          } catch {
-            // ignore
-          }
-        }
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-      <div className="flex flex-col gap-2 sm:flex-row">
-        <input
-          value={model}
-          onChange={(e) => setModel(e.target.value)}
-          className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs outline-none focus:border-red-500/60"
-        />
-        <button
-          disabled={loading}
-          onClick={send}
-          className="omni-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
-        >
-          <Send className="h-3.5 w-3.5" /> {loading ? 'Streaming...' : 'Send'}
-        </button>
-      </div>
-      <textarea
-        rows={3}
-        value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-        className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs outline-none"
-      />
-      <pre className="min-h-48 whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950 p-4 font-mono text-xs text-zinc-200">
-        {output || '// Streamed response will appear here...'}
-      </pre>
     </div>
   );
 }

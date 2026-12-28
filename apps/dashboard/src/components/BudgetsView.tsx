@@ -6,7 +6,6 @@ import {
   ArrowRight,
   ChevronDown,
   Cpu,
-  Flame,
   Gauge,
   Globe,
   KeyRound,
@@ -19,7 +18,6 @@ import {
   Search,
   Server,
   Shield,
-  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Snowflake,
@@ -606,114 +604,72 @@ export function BudgetsView({
         )}
       </AnimatePresence>
 
-      {/* Row 1: Top Glass Summary Strip + Freeze Control */}
+      {/* Row 1: Summary & Kill-Switch Strip */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {[
           {
-            title: 'Active Hard Caps',
+            title: 'Active hard caps',
             value: String(summary.activeHard),
-            sub: `${summary.softCount} soft warn · ${defaultGuards.length} built-in defaults`,
-            accent: '#ef4444',
-            icon: Shield,
+            sub: `${summary.softCount} soft, ${defaultGuards.length} built-in defaults`,
             valueClass: 'text-zinc-100',
           },
           {
-            title: 'Near Drain',
+            title: 'Near drain',
             value: String(summary.draining),
-            sub: 'Pre-shifting new traffic to fresher accounts',
-            accent: '#f59e0b',
-            icon: Flame,
+            sub: 'Shifting traffic to fresher accounts',
             valueClass: summary.draining > 0 ? 'text-amber-300' : 'text-zinc-100',
           },
           {
-            title: 'Exhausted Pools',
+            title: 'Exhausted pools',
             value: String(summary.capped),
-            sub: summary.capped > 0 ? 'Stopped cleanly with HTTP 429' : 'All pools have remaining headroom',
-            accent: summary.capped > 0 ? '#ef4444' : '#10b981',
-            icon: summary.capped > 0 ? ShieldAlert : ShieldCheck,
+            sub: summary.capped > 0 ? 'Stopped cleanly with HTTP 429' : 'All pools have headroom',
             valueClass: summary.capped > 0 ? 'text-red-400' : 'text-emerald-400',
           },
-        ].map((card, i) => {
-          const Icon = card.icon;
-          return (
-            <motion.div
-              key={card.title}
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.25, delay: i * 0.04, ease: [0.23, 1, 0.32, 1] }}
-              className="relative overflow-hidden rounded-2xl border border-zinc-800/90 bg-gradient-to-b from-zinc-900/80 to-zinc-950/95 p-4 shadow-[0_12px_36px_-16px_rgba(0,0,0,0.75)]"
-            >
-              <div
-                className="pointer-events-none absolute inset-x-0 top-0 h-[2px]"
-                style={{ background: `linear-gradient(90deg, transparent, ${card.accent}, transparent)` }}
-              />
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-[11px] font-medium text-zinc-400">{card.title}</div>
-                  <div className={`mt-1.5 text-xl font-bold tracking-tight tabular-nums ${card.valueClass}`}>
-                    {card.value}
-                  </div>
-                  <div className="mt-1 text-[11px] text-zinc-500">{card.sub}</div>
-                </div>
-                <div
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border"
-                  style={{
-                    backgroundColor: `${card.accent}18`,
-                    borderColor: `${card.accent}40`,
-                    color: card.accent,
-                  }}
-                >
-                  <Icon className="h-4 w-4" />
-                </div>
-              </div>
-            </motion.div>
-          );
-        })}
+        ].map((card) => (
+          <div key={card.title} className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="text-xs font-medium text-zinc-400">{card.title}</div>
+            <div className={`mt-1.5 text-xl font-semibold tracking-tight tabular-nums ${card.valueClass}`}>
+              {card.value}
+            </div>
+            <div className="mt-1 text-xs text-zinc-500">{card.sub}</div>
+          </div>
+        ))}
 
         {/* Card 4: Global Kill-Switch Control */}
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.25, delay: 0.12, ease: [0.23, 1, 0.32, 1] }}
-          className={`relative overflow-hidden rounded-2xl border p-4 shadow-[0_12px_36px_-16px_rgba(0,0,0,0.75)] ${
+        <div
+          className={`rounded-xl border p-4 ${
             globalFreeze
-              ? 'border-red-500/60 bg-gradient-to-b from-red-950/50 to-zinc-950/95'
-              : 'border-zinc-800/90 bg-gradient-to-b from-zinc-900/80 to-zinc-950/95'
+              ? 'border-red-500/60 bg-red-950/30'
+              : 'border-zinc-800 bg-zinc-900/60'
           }`}
         >
-          <div
-            className="pointer-events-none absolute inset-x-0 top-0 h-[2px]"
-            style={{
-              background: `linear-gradient(90deg, transparent, ${globalFreeze ? '#ef4444' : '#38bdf8'}, transparent)`,
-            }}
-          />
           <div className="flex h-full flex-col justify-between gap-2.5">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <div className="text-[11px] font-medium text-zinc-400">Gateway Kill-Switch</div>
-                <div className={`mt-0.5 text-sm font-semibold ${globalFreeze ? 'text-red-300' : 'text-emerald-300'}`}>
-                  {globalFreeze ? 'Frozen (503)' : 'Routing Active'}
+                <div className="text-xs font-medium text-zinc-400">Gateway kill-switch</div>
+                <div className={`mt-0.5 text-sm font-semibold ${globalFreeze ? 'text-red-300' : 'text-emerald-400'}`}>
+                  {globalFreeze ? 'Frozen (503)' : 'Routing active'}
                 </div>
               </div>
-              <Snowflake className={`h-4 w-4 ${globalFreeze ? 'text-red-400' : 'text-sky-400'}`} />
+              <Snowflake className={`h-4 w-4 ${globalFreeze ? 'text-red-400' : 'text-zinc-500'}`} />
             </div>
 
             {globalFreeze ? (
               <button
                 type="button"
                 onClick={() => void handleToggleFreeze(false)}
-                className="omni-press w-full rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"
+                className="omni-press w-full rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
               >
-                Unfreeze Traffic
+                Unfreeze traffic
               </button>
             ) : confirmFreeze ? (
               <div className="flex gap-1.5">
                 <button
                   type="button"
                   onClick={() => void handleToggleFreeze(true)}
-                  className="omni-press flex-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
+                  className="omni-press flex-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-500"
                 >
-                  Confirm Freeze
+                  Confirm freeze
                 </button>
                 <button
                   type="button"
@@ -727,27 +683,25 @@ export function BudgetsView({
               <button
                 type="button"
                 onClick={() => setConfirmFreeze(true)}
-                className="omni-press w-full rounded-lg border border-zinc-700/90 bg-zinc-900/90 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-red-500/50 hover:text-red-300"
+                className="omni-press w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:border-red-500/50 hover:text-red-300"
               >
-                Emergency Freeze
+                Emergency freeze
               </button>
             )}
           </div>
-        </motion.div>
+        </div>
       </div>
 
-      {/* Row 2: 12-Column Studio Workspace */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* LEFT COLUMN (5 cols): Guided Token Limit Builder */}
+      {/* Row 2: 12-Column Workspace */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* LEFT COLUMN (5 cols): Token Limit Builder */}
         <div className="lg:col-span-5">
-          <div className="relative overflow-hidden rounded-2xl border border-zinc-800/90 bg-gradient-to-b from-zinc-900/80 to-zinc-950/95 p-5 shadow-[0_14px_40px_-14px_rgba(0,0,0,0.8)]">
-            <div className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-transparent via-red-500/80 to-transparent" />
-
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Gauge className="h-4 w-4 text-red-400" />
+                <Gauge className="h-4 w-4 text-zinc-400" />
                 <h2 className="text-sm font-semibold text-zinc-100">
-                  {editingId ? 'Edit Token Limit' : 'Add Token Limit'}
+                  {editingId ? 'Edit token limit' : 'Add token limit'}
                 </h2>
               </div>
               {editingId && (
@@ -1282,18 +1236,18 @@ export function BudgetsView({
                 type="button"
                 disabled={saving}
                 onClick={() => void handleSave()}
-                className="omni-press flex w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-xs font-semibold text-white shadow-[0_8px_24px_-8px_rgba(239,68,68,0.75)] hover:bg-red-500 disabled:opacity-50"
+                className="omni-press flex w-full items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-50"
               >
                 <Shield className="h-4 w-4" />
                 {saving
                   ? 'Saving...'
                   : editingId
-                    ? 'Update Limit'
+                    ? 'Update limit'
                     : targetTab === 'provider' && modelScope === 'specific' && selectedModels.length > 1
-                      ? `Save ${selectedModels.length} Model Limits`
+                      ? `Save ${selectedModels.length} model limits`
                       : mode === 'hard'
-                        ? 'Save Hard Limit'
-                        : 'Save Soft Limit'}
+                        ? 'Save hard limit'
+                        : 'Save soft limit'}
               </button>
             </div>
           </div>
@@ -1369,16 +1323,16 @@ export function BudgetsView({
                 const borderClass = !b.enabled
                   ? 'border-zinc-800/70 opacity-75'
                   : b.allCapped
-                    ? 'border-red-500/55 shadow-[0_10px_30px_-14px_rgba(239,68,68,0.45)]'
+                    ? 'border-red-500/55'
                     : isDraining
                       ? 'border-amber-500/45'
-                      : 'border-zinc-800/90';
+                      : 'border-zinc-800';
 
                 return (
                   <motion.div
                     layout
                     key={b.id}
-                    className={`rounded-2xl border bg-gradient-to-b from-zinc-900/80 to-zinc-950/95 p-4 transition-colors ${borderClass}`}
+                    className={`rounded-xl border bg-zinc-900/60 p-4 transition-colors ${borderClass}`}
                   >
                     {/* Card Header */}
                     <div className="flex flex-wrap items-start justify-between gap-3">
