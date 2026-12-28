@@ -156,4 +156,65 @@ models:
     expect(trimContinuationOverlap('hello world ', 'world again')).toBe('world again');
     expect(trimContinuationOverlap('brown fox ', 'brown fox jumps')).toBe('jumps');
   });
+
+  it('distinguishes soft vs hard budgets, supports SQLite usage hydration, and honors manual reset floors', () => {
+    const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+    const budget = new BudgetEngine();
+
+    // Soft policy: warns/drains without blocking or clamping
+    budget.addPolicy({
+      id: 'soft1',
+      scopeKey: 'account:conn_soft',
+      mode: 'soft',
+      drainAt: 0.8,
+      windows: [{ id: 'daily', kind: 'calendar', unit: 'tokens', limit: 1000, calendarPeriod: 'day', resetTimeUtc: '00:00' }],
+    });
+    budget.seedUsage([{ scopeKey: 'account:conn_soft', entry: { ts: now - 60_000, tokens: 1200, requests: 1, usd: 0 } }]);
+    const softRes = budget.reserve({
+      scopeKeys: ['account:conn_soft'],
+      estInputTokens: 200,
+      requestedMaxOutputTokens: 500,
+      now,
+    });
+    expect(softRes.granted).toBe(true);
+    expect(softRes.isDraining).toBe(true);
+    expect(softRes.clampedMaxOutputTokens).toBe(500);
+    budget.release(softRes.reservationId!);
+
+    // Hard policy: hydrated usage blocks immediately until reset floor clears it
+    budget.addPolicy({
+      id: 'hard1',
+      scopeKey: 'account_model:conn_1::glm-5',
+      mode: 'hard',
+      drainAt: 0.85,
+      windows: [{ id: 'daily', kind: 'calendar', unit: 'tokens', limit: 1000, calendarPeriod: 'day', resetTimeUtc: '00:00' }],
+    });
+    budget.seedUsage([{ scopeKey: 'account_model:conn_1::glm-5', entry: { ts: now - 60_000, tokens: 980, requests: 1, usd: 0 } }]);
+    expect(budget.isHardCapped(['account_model:conn_1::glm-5'], now).capped).toBe(true);
+
+    const blocked = budget.reserve({
+      scopeKeys: ['account_model:conn_1::glm-5'],
+      estInputTokens: 50,
+      requestedMaxOutputTokens: 200,
+      now,
+    });
+    expect(blocked.granted).toBe(false);
+
+    // Manual reset floor clears window usage without deleting historical entries
+    budget.setResetFloor('account_model:conn_1::glm-5', now - 1000);
+    expect(budget.isHardCapped(['account_model:conn_1::glm-5'], now).capped).toBe(false);
+    const afterReset = budget.reserve({
+      scopeKeys: ['account_model:conn_1::glm-5'],
+      estInputTokens: 50,
+      requestedMaxOutputTokens: 200,
+      now,
+    });
+    expect(afterReset.granted).toBe(true);
+    budget.release(afterReset.reservationId!);
+
+    const statuses = budget.getScopeStatuses('account_model:conn_1::glm-5', now);
+    expect(statuses[0]?.mode).toBe('hard');
+    expect(statuses[0]?.isCapped).toBe(false);
+    expect(statuses[0]?.remaining).toBe(1000);
+  });
 });

@@ -38,14 +38,24 @@ export interface WindowStatus {
   windowId: string;
   kind: DefaultBudgetWindow['kind'];
   unit: DefaultBudgetWindow['unit'];
+  mode: 'hard' | 'soft';
   used: number;
   reserved: number;
+  remaining: number;
   limit: number;
   utilization: number;
   resetAt: number | null;
   isDraining: boolean;
+  isCapped: boolean;
   projectedExhaustionAt?: number | null;
   inferred?: boolean;
+}
+
+export interface HardCapCheck {
+  capped: boolean;
+  scopeKey?: string;
+  windowId?: string;
+  reason?: string;
 }
 
 const MIN_OUTPUT_FLOOR = 64;
@@ -56,6 +66,32 @@ export class BudgetEngine {
   private readonly activeReservations = new Map<string, Reservation>();
   private readonly concurrencyCount = new Map<string, number>();
   private readonly inferredLimits = new Map<string, { limit: number; recordedAt: number }>();
+  private readonly resetFloors = new Map<string, number>();
+
+  clearHistory(): void {
+    this.history.clear();
+  }
+
+  seedUsage(items: Array<{ scopeKey: string; entry: UsageEntry }>): void {
+    for (const item of items) {
+      const list = this.history.get(item.scopeKey) ?? [];
+      list.push(item.entry);
+      this.history.set(item.scopeKey, list);
+    }
+  }
+
+  setResetFloor(scopeKey: string, ts: number): void {
+    this.resetFloors.set(scopeKey, ts);
+  }
+
+  setResetFloors(floors: Record<string, number>): void {
+    this.resetFloors.clear();
+    for (const [k, v] of Object.entries(floors)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        this.resetFloors.set(k, v);
+      }
+    }
+  }
 
   /**
    * Learned quota inference: when an account returns 429/quota_exhausted without published headers,
@@ -79,15 +115,73 @@ export class BudgetEngine {
   projectExhaustionAt(scopeKey: string, remaining: number, unit: 'tokens' | 'requests' | 'usd', now = Date.now()): number | null {
     if (remaining <= 0) return now;
     const lookbackMs = 30 * 60_000;
-    const recent = (this.history.get(scopeKey) ?? []).filter((e) => e.ts >= now - lookbackMs);
+    const floor = this.resetFloors.get(scopeKey) ?? 0;
+    const cutoff = Math.max(now - lookbackMs, floor);
+    const recent = (this.history.get(scopeKey) ?? []).filter((e) => e.ts >= cutoff);
     if (recent.length < 2) return null;
     const burned = recent.reduce(
       (s, e) => s + (unit === 'tokens' ? e.tokens : unit === 'requests' ? e.requests : e.usd),
       0
     );
     if (burned <= 0) return null;
-    const ratePerMs = burned / lookbackMs;
+    const spanMs = Math.max(60_000, now - cutoff);
+    const ratePerMs = burned / spanMs;
     return Math.round(now + remaining / ratePerMs);
+  }
+
+  /**
+   * Read-only pre-flight check: returns whether any HARD policy across `scopeKeys` is already exhausted.
+   */
+  isHardCapped(scopeKeys: string[], now = Date.now()): HardCapCheck {
+    for (const scopeKey of scopeKeys) {
+      const list = this.policies.get(scopeKey);
+      if (!list) continue;
+      for (const policy of list) {
+        if (policy.mode !== 'hard') continue;
+        for (const win of policy.windows) {
+          if (win.kind === 'concurrency') {
+            const cur = this.concurrencyCount.get(scopeKey) ?? 0;
+            if (cur >= win.limit) {
+              return {
+                capped: true,
+                scopeKey,
+                windowId: win.id,
+                reason: `Concurrency cap (${cur}/${win.limit})`,
+              };
+            }
+            continue;
+          }
+          const { used, reserved } = this.computeWindowUsage(scopeKey, win, now);
+          const totalUsed = used + reserved;
+          const remaining = win.limit - totalUsed;
+          if (win.unit === 'requests' && remaining < 1) {
+            return {
+              capped: true,
+              scopeKey,
+              windowId: win.id,
+              reason: `Request limit reached (${totalUsed}/${win.limit})`,
+            };
+          }
+          if (win.unit === 'tokens' && remaining < MIN_OUTPUT_FLOOR) {
+            return {
+              capped: true,
+              scopeKey,
+              windowId: win.id,
+              reason: `Token hard cap reached (${Math.floor(totalUsed)}/${win.limit})`,
+            };
+          }
+          if (win.unit === 'usd' && remaining <= 0) {
+            return {
+              capped: true,
+              scopeKey,
+              windowId: win.id,
+              reason: `USD hard cap reached ($${totalUsed.toFixed(4)}/$${win.limit})`,
+            };
+          }
+        }
+      }
+    }
+    return { capped: false };
   }
 
   setPolicies(list: BudgetPolicy[]): void {
@@ -130,7 +224,10 @@ export class BudgetEngine {
         for (const win of policy.windows) {
           if (win.kind === 'concurrency') {
             const cur = this.concurrencyCount.get(scopeKey) ?? 0;
-            if (cur >= win.limit) {
+            if (win.limit > 0 && cur / win.limit >= policy.drainAt) {
+              isDraining = true;
+            }
+            if (policy.mode === 'hard' && cur >= win.limit) {
               return {
                 granted: false,
                 isDraining: true,
@@ -145,9 +242,11 @@ export class BudgetEngine {
           const util = win.limit > 0 ? totalUsed / win.limit : 0;
           if (util >= policy.drainAt) {
             isDraining = true;
-            if (!params.allowDraining && policy.mode === 'hard') {
-              // For non-sticky new sessions, draining accounts can be skipped if caller requests
-            }
+          }
+
+          // Soft policies warn and signal draining to prefer fresher accounts without blocking or clamping
+          if (policy.mode === 'soft') {
+            continue;
           }
 
           const remaining = win.limit - totalUsed;
@@ -161,39 +260,31 @@ export class BudgetEngine {
               };
             }
           } else if (win.unit === 'tokens') {
-            if (policy.mode === 'hard') {
-              if (remaining < params.estInputTokens + MIN_OUTPUT_FLOOR) {
-                return {
-                  granted: false,
-                  isDraining: true,
-                  blockedBy: {
-                    scopeKey,
-                    windowId: win.id,
-                    reason: `Token headroom too low (${Math.max(0, Math.floor(remaining))} left, need >= ${params.estInputTokens + MIN_OUTPUT_FLOOR})`,
-                  },
-                };
-              }
-              const availOut = Math.floor(remaining - params.estInputTokens);
-              if (availOut < maxAllowedOutput) {
-                maxAllowedOutput = Math.max(MIN_OUTPUT_FLOOR, availOut);
-              }
-            } else if (remaining <= 0) {
+            if (remaining < params.estInputTokens + MIN_OUTPUT_FLOOR) {
               return {
                 granted: false,
                 isDraining: true,
-                blockedBy: { scopeKey, windowId: win.id, reason: `Soft token limit exceeded (${totalUsed}/${win.limit})` },
+                blockedBy: {
+                  scopeKey,
+                  windowId: win.id,
+                  reason: `Token headroom too low (${Math.max(0, Math.floor(remaining))} left, need >= ${params.estInputTokens + MIN_OUTPUT_FLOOR})`,
+                },
               };
+            }
+            const availOut = Math.floor(remaining - params.estInputTokens);
+            if (availOut < maxAllowedOutput) {
+              maxAllowedOutput = Math.max(MIN_OUTPUT_FLOOR, availOut);
             }
           } else if (win.unit === 'usd') {
             const estTotalUsd = (params.estInputTokens + maxAllowedOutput) * costPerToken;
-            if (remaining <= 0 || (policy.mode === 'hard' && costPerToken > 0 && remaining < params.estInputTokens * costPerToken)) {
+            if (remaining <= 0 || (costPerToken > 0 && remaining < params.estInputTokens * costPerToken)) {
               return {
                 granted: false,
                 isDraining: true,
                 blockedBy: { scopeKey, windowId: win.id, reason: `USD budget exhausted ($${totalUsed.toFixed(4)}/$${win.limit})` },
               };
             }
-            if (policy.mode === 'hard' && costPerToken > 0 && estTotalUsd > remaining) {
+            if (costPerToken > 0 && estTotalUsd > remaining) {
               const affordOut = Math.floor(remaining / costPerToken - params.estInputTokens);
               if (affordOut < MIN_OUTPUT_FLOOR) {
                 return {
@@ -263,37 +354,52 @@ export class BudgetEngine {
       for (const win of policy.windows) {
         if (win.kind === 'concurrency') {
           const cur = this.concurrencyCount.get(scopeKey) ?? 0;
+          const remaining = Math.max(0, win.limit - cur);
           out.push({
             scopeKey,
             windowId: win.id,
             kind: win.kind,
             unit: win.unit,
+            mode: policy.mode,
             used: cur,
             reserved: 0,
+            remaining,
             limit: win.limit,
             utilization: win.limit > 0 ? cur / win.limit : 0,
             resetAt: null,
             isDraining: win.limit > 0 && cur / win.limit >= policy.drainAt,
+            isCapped: cur >= win.limit,
           });
           continue;
         }
         const { used, reserved, resetAt } = this.computeWindowUsage(scopeKey, win, now);
-        const util = win.limit > 0 ? (used + reserved) / win.limit : 0;
+        const total = used + reserved;
+        const remaining = Math.max(0, win.limit - total);
+        const util = win.limit > 0 ? total / win.limit : 0;
+        const isCapped =
+          win.unit === 'tokens'
+            ? win.limit - total < MIN_OUTPUT_FLOOR
+            : win.unit === 'requests'
+              ? win.limit - total < 1
+              : win.limit - total <= 0;
         const proj =
           win.unit !== 'concurrent'
-            ? this.projectExhaustionAt(scopeKey, Math.max(0, win.limit - used - reserved), win.unit, now)
+            ? this.projectExhaustionAt(scopeKey, remaining, win.unit, now)
             : null;
         out.push({
           scopeKey,
           windowId: win.id,
           kind: win.kind,
           unit: win.unit,
+          mode: policy.mode,
           used,
           reserved,
+          remaining,
           limit: win.limit,
           utilization: util,
           resetAt,
           isDraining: util >= policy.drainAt,
+          isCapped,
           projectedExhaustionAt: proj,
         });
       }
@@ -319,10 +425,12 @@ export class BudgetEngine {
     now: number
   ): { used: number; reserved: number; resetAt: number | null } {
     const { windowStart, resetAt } = getWindowBounds(win, now);
+    const floor = this.resetFloors.get(scopeKey) ?? 0;
+    const effectiveStart = Math.max(windowStart, floor);
     const entries = this.history.get(scopeKey) ?? [];
     let used = 0;
     for (const e of entries) {
-      if (e.ts >= windowStart) {
+      if (e.ts >= effectiveStart) {
         if (win.unit === 'tokens') used += e.tokens;
         else if (win.unit === 'requests') used += e.requests;
         else if (win.unit === 'usd') used += e.usd;
