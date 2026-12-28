@@ -217,4 +217,102 @@ models:
     expect(statuses[0]?.isCapped).toBe(false);
     expect(statuses[0]?.remaining).toBe(1000);
   });
+
+  it('auto-fails over to Account #2 when Account #1 hits a model-specific hard cap, and hard-stops with 429 when all accounts hit cap', async () => {
+    const reg = new PluginRegistry();
+    const servedBy: string[] = [];
+    const mockProvider = defineProvider({
+      manifest: {
+        id: 'mockp',
+        name: 'MockP',
+        version: '1.0.0',
+        tier: 'free',
+        category: 'free',
+        capabilities: ['chat', 'stream'],
+        authModes: ['apiKey'],
+        authFields: [],
+      },
+      staticModels: [{ id: 'glm-5' }, { id: 'fast-1' }],
+      async *chat(req, ctx): AsyncIterable<IREvent> {
+        servedBy.push(`${ctx.connectionId}:${req.model}`);
+        yield { type: 'start', id: 's1', model: req.model };
+        yield { type: 'text.delta', index: 0, text: `ok from ${ctx.connectionId}` };
+        yield { type: 'usage', usage: { input: 100, output: 150 } };
+        yield { type: 'finish', reason: 'stop' };
+      },
+    });
+    reg.register(mockProvider);
+
+    const budget = new BudgetEngine();
+    budget.addPolicy({
+      id: 'p_c1_glm',
+      scopeKey: 'account_model:c1::glm-5',
+      mode: 'hard',
+      drainAt: 0.85,
+      windows: [{ id: 'daily', kind: 'calendar', unit: 'tokens', limit: 300, calendarPeriod: 'day', resetTimeUtc: '00:00' }],
+    });
+    budget.addPolicy({
+      id: 'p_c2_glm',
+      scopeKey: 'account_model:c2::glm-5',
+      mode: 'hard',
+      drainAt: 0.85,
+      windows: [{ id: 'daily', kind: 'calendar', unit: 'tokens', limit: 300, calendarPeriod: 'day', resetTimeUtc: '00:00' }],
+    });
+
+    const breakers = new CircuitBreakerMap();
+    const planner = new RoutePlanner();
+    const connections = [
+      { id: 'c1', providerId: 'mockp', label: 'Acct 1', priority: 1, enabled: true, status: 'healthy', credential: {}, settings: {} },
+      { id: 'c2', providerId: 'mockp', label: 'Acct 2', priority: 2, enabled: true, status: 'healthy', credential: {}, settings: {} },
+    ];
+
+    const runReq = async (model: string) => {
+      const plan = planner.buildPlan({ requestedModel: model, connections, combos: [], registry: reg, budget, breakers });
+      const evs: IREvent[] = [];
+      for await (const ev of executePlan({
+        request: {
+          model,
+          stream: false,
+          maxOutputTokens: 200,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          metadata: { requestId: `r_${Math.random()}` },
+        },
+        candidates: plan.candidates,
+        continuationMode: 'full',
+        registry: reg,
+        budget,
+        breakers,
+        planner,
+        planSkipped: plan.skipped,
+      })) {
+        evs.push(ev);
+      }
+      return evs;
+    };
+
+    // 1st glm-5 call -> Acct 1 (250/300 used -> 50 left < 64 floor -> capped)
+    const ev1 = await runReq('mockp/glm-5');
+    expect(ev1.some((e) => e.type === 'finish')).toBe(true);
+    expect(servedBy[0]).toBe('c1:glm-5');
+
+    // 2nd glm-5 call -> auto-fails over to Acct 2
+    const ev2 = await runReq('mockp/glm-5');
+    expect(ev2.some((e) => e.type === 'finish')).toBe(true);
+    expect(servedBy[1]).toBe('c2:glm-5');
+
+    // Acct 1 is STILL usable for fast-1
+    const evOther = await runReq('mockp/fast-1');
+    expect(evOther.some((e) => e.type === 'finish')).toBe(true);
+    expect(servedBy[2]).toBe('c1:fast-1');
+
+    // 3rd glm-5 call -> all accounts capped -> strict 429 quota_exhausted
+    const ev3 = await runReq('mockp/glm-5');
+    const err = ev3.find((e) => e.type === 'error');
+    expect(err?.type).toBe('error');
+    if (err?.type === 'error') {
+      expect(err.status).toBe(429);
+      expect(err.errorClass).toBe('quota_exhausted');
+    }
+    expect(servedBy.length).toBe(3);
+  });
 });

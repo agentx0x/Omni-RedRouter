@@ -50,6 +50,7 @@ export function trimContinuationOverlap(soFar: string, nextText: string): string
 export async function* executePlan(params: {
   request: IRRequest;
   candidates: RouteCandidate[];
+  planSkipped?: Array<{ connectionId: string; providerId: string; model: string; reason: string }>;
   continuationMode: 'off' | 'text-only' | 'full';
   registry: PluginRegistry;
   budget: BudgetEngine;
@@ -68,6 +69,7 @@ export async function* executePlan(params: {
   let accumulatedText = '';
   let servedCandidate: RouteCandidate | null = null;
   let lastError: Extract<IREvent, { type: 'error' }> | null = null;
+  let lastBudgetError: Extract<IREvent, { type: 'error' }> | null = null;
   let prevCandidate: RouteCandidate | null = null;
 
   params.eventBus?.emit({
@@ -79,13 +81,22 @@ export async function* executePlan(params: {
   });
 
   if (params.candidates.length === 0) {
-    const errEv: Extract<IREvent, { type: 'error' }> = {
-      type: 'error',
-      errorClass: 'quota_exhausted',
-      message: 'No healthy or within-budget provider accounts available for this model/combo.',
-      status: 503,
-      retryable: false,
-    };
+    const hardCapSkipped = (params.planSkipped ?? []).find((s) => s.reason.startsWith('Hard limit reached'));
+    const errEv: Extract<IREvent, { type: 'error' }> = hardCapSkipped
+      ? {
+          type: 'error',
+          errorClass: 'quota_exhausted',
+          message: `All eligible accounts reached their hard limit (${hardCapSkipped.reason}).`,
+          status: 429,
+          retryable: false,
+        }
+      : {
+          type: 'error',
+          errorClass: 'quota_exhausted',
+          message: 'No healthy or within-budget provider accounts available for this model/combo.',
+          status: 503,
+          retryable: false,
+        };
     yield errEv;
     params.onSummary?.({
       servedProvider: null,
@@ -141,6 +152,7 @@ export async function* executePlan(params: {
 
     const scopeKeys = [
       `account:${cand.connection.id}`,
+      `account_model:${cand.connection.id}::${cand.model}`,
       `provider:${cand.providerId}`,
       `model:${cand.providerId}/${cand.model}`,
       'global:*',
@@ -155,6 +167,14 @@ export async function* executePlan(params: {
     });
 
     if (!reservation.granted) {
+      const reason = reservation.blockedBy?.reason ?? 'Budget exceeded';
+      lastBudgetError = {
+        type: 'error',
+        errorClass: 'quota_exhausted',
+        message: `Hard limit reached (${reservation.blockedBy?.scopeKey ?? 'budget'}): ${reason}`,
+        status: 429,
+        retryable: false,
+      };
       attempts.push({
         ord: attempts.length + 1,
         connectionId: cand.connection.id,
@@ -162,7 +182,7 @@ export async function* executePlan(params: {
         model: cand.model,
         status: 'error',
         errorClass: 'quota_exhausted',
-        errorMessage: reservation.blockedBy?.reason ?? 'Budget exceeded',
+        errorMessage: reason,
         durationMs: 0,
         continuation: isContinuation,
       });
@@ -175,7 +195,7 @@ export async function* executePlan(params: {
           fromProviderId: prevCandidate.providerId,
           toConnectionId: cand.connection.id,
           toProviderId: cand.providerId,
-          reason: reservation.blockedBy?.reason ?? 'budget',
+          reason,
           midStream: isContinuation,
         });
       }
@@ -403,13 +423,15 @@ export async function* executePlan(params: {
   }
 
   // All candidates failed
-  const finalErr = lastError ?? {
-    type: 'error' as const,
-    errorClass: 'server_error' as const,
-    message: 'All fallback candidates failed.',
-    status: 502,
-    retryable: false,
-  };
+  const finalErr =
+    lastError ??
+    lastBudgetError ?? {
+      type: 'error' as const,
+      errorClass: 'server_error' as const,
+      message: 'All fallback candidates failed.',
+      status: 502,
+      retryable: false,
+    };
   yield finalErr;
 
   const summary: ExecutionSummary = {

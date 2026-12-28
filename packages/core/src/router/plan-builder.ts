@@ -80,6 +80,8 @@ export class RoutePlanner {
     budget: BudgetEngine;
     breakers: CircuitBreakerMap;
     sessionId?: string;
+    apiKeyId?: string;
+    endpointId?: string;
     now?: number;
   }): PlanResult {
     const now = params.now ?? Date.now();
@@ -103,7 +105,7 @@ export class RoutePlanner {
       const { providerId, model } = this.parseTarget(step.target, params.registry);
       const matchingConns = params.connections.filter((c) => c.providerId === providerId);
       const strategy = (step.strategy ?? combo?.strategy ?? 'priority') as RoutingStrategy;
-      const ordered = this.orderConnections(matchingConns, `${providerId}:${model}`, strategy, params.budget, now);
+      const ordered = this.orderConnections(matchingConns, `${providerId}:${model}`, model, strategy, params.budget, now);
 
       for (const conn of ordered) {
         const dedupKey = `${conn.id}::${model}`;
@@ -121,6 +123,25 @@ export class RoutePlanner {
             providerId,
             model,
             reason: `Circuit open (${st?.lastErrorClass ?? 'cooldown'})`,
+          });
+          continue;
+        }
+        const candidateScopes = [
+          `account:${conn.id}`,
+          `account_model:${conn.id}::${model}`,
+          `provider:${providerId}`,
+          `model:${providerId}/${model}`,
+          'global:*',
+        ];
+        if (params.apiKeyId) candidateScopes.push(`apikey:${params.apiKeyId}`);
+        if (params.endpointId) candidateScopes.push(`endpoint:${params.endpointId}`);
+        const capCheck = params.budget.isHardCapped(candidateScopes, now);
+        if (capCheck.capped) {
+          skipped.push({
+            connectionId: conn.id,
+            providerId,
+            model,
+            reason: `Hard limit reached: ${capCheck.reason ?? capCheck.scopeKey ?? 'budget'}`,
           });
           continue;
         }
@@ -165,12 +186,19 @@ export class RoutePlanner {
   private orderConnections(
     conns: RouteConnection[],
     poolKey: string,
+    model: string,
     strategy: RoutingStrategy,
     budget: BudgetEngine,
     now: number
   ): RouteConnection[] {
     const list = [...conns];
     if (list.length <= 1) return list;
+
+    const effectiveUtil = (connId: string) =>
+      Math.max(
+        budget.getMaxUtilization(`account:${connId}`, now),
+        budget.getMaxUtilization(`account_model:${connId}::${model}`, now)
+      );
 
     switch (strategy) {
       case 'round-robin': {
@@ -180,16 +208,10 @@ export class RoutePlanner {
       }
       case 'quota-aware':
       case 'least-used':
-        return list.sort(
-          (a, b) => budget.getMaxUtilization(`account:${a.id}`, now) - budget.getMaxUtilization(`account:${b.id}`, now)
-        );
+        return list.sort((a, b) => effectiveUtil(a.id) - effectiveUtil(b.id));
       case 'fill-first':
         // Drain most-used non-exhausted account first to maximize subscription utilization before reset
-        return list.sort((a, b) => {
-          const ua = budget.getMaxUtilization(`account:${a.id}`, now);
-          const ub = budget.getMaxUtilization(`account:${b.id}`, now);
-          return ub - ua;
-        });
+        return list.sort((a, b) => effectiveUtil(b.id) - effectiveUtil(a.id));
       case 'latency-aware':
         return list.sort(
           (a, b) => (this.latencyEwma.get(a.id) ?? 500) - (this.latencyEwma.get(b.id) ?? 500)
