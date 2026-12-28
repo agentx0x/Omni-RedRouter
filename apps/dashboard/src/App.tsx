@@ -42,6 +42,7 @@ import { SettingsView } from './components/SettingsView';
 import { ProviderCard } from './components/ProviderCard';
 import { ConnectedAccountCard } from './components/ConnectedAccountCard';
 import { EndpointsView, type ApiKeyItem, type EndpointItem } from './components/EndpointsView';
+import { BudgetsView } from './components/BudgetsView';
 import { ThemeToggle, useTheme } from './components/ThemeToggle';
 
 type NavTab = 'overview' | 'providers' | 'combos' | 'endpoints' | 'budgets' | 'translator' | 'playground' | 'settings';
@@ -259,6 +260,16 @@ export default function App() {
             <h1 className="text-base font-semibold tracking-tight text-zinc-100">
               {NAV_ITEMS.find((n) => n.id === tab)?.label}
             </h1>
+            {ov?.globalFreeze && (
+              <button
+                type="button"
+                onClick={() => setTab('budgets')}
+                className="flex items-center gap-1.5 rounded-full border border-red-500/60 bg-red-600/20 px-2.5 py-0.5 text-[11px] font-semibold text-red-200 hover:bg-red-600/30"
+              >
+                <ShieldAlert className="h-3 w-3 text-red-400" />
+                <span>FROZEN (503)</span>
+              </button>
+            )}
             {lastFailover && (
               <motion.div
                 layoutId="failover-pill"
@@ -444,19 +455,26 @@ export default function App() {
                       ov!.budgets.slice(0, 5).map((b) => {
                         const st = b.statuses[0];
                         const pct = st ? Math.min(100, Math.round(st.utilization * 100)) : 0;
+                        const label = b.display?.title ?? `${b.scopeKind}:${b.scopeId}`;
+                        const barColor = b.allCapped ? 'bg-red-500' : pct >= Math.round(b.drainAt * 100) ? 'bg-amber-400' : 'bg-emerald-500';
                         return (
                           <div key={b.id} className="space-y-1">
-                            <div className="flex justify-between text-xs">
-                              <span className="font-mono text-zinc-200">
-                                {b.scopeKind}:{b.scopeId}
-                              </span>
-                              <span className="tabular-nums text-zinc-400">
-                                {pct}% ({b.mode})
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate font-medium text-zinc-200">{label}</span>
+                                {b.display?.modelId && (
+                                  <span className="shrink-0 rounded bg-red-500/15 px-1.5 py-0.5 font-mono text-[10px] text-red-300">
+                                    {b.display.modelId}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="shrink-0 tabular-nums text-zinc-400">
+                                {!b.enabled ? 'paused' : b.allCapped ? 'CAPPED' : `${pct}% (${b.mode})`}
                               </span>
                             </div>
                             <div className="h-1.5 overflow-hidden rounded-full bg-zinc-800">
                               <div
-                                className={`h-full rounded-full ${pct >= 85 ? 'bg-amber-400' : 'bg-red-500'}`}
+                                className={`h-full rounded-full ${barColor}`}
                                 style={{ width: `${pct}%` }}
                               />
                             </div>
@@ -504,9 +522,14 @@ export default function App() {
 
           {tab === 'budgets' && (
             <BudgetsView
-              budgets={ov?.budgets ?? []}
+              providers={providersQ.data?.providers ?? []}
               connections={ov?.connections ?? []}
-              onRefresh={() => void qc.invalidateQueries({ queryKey: ['overview'] })}
+              endpoints={endpointsQ.data?.endpoints ?? []}
+              keys={keysQ.data?.keys ?? []}
+              onRefresh={() => {
+                void qc.invalidateQueries({ queryKey: ['overview'] });
+                void qc.invalidateQueries({ queryKey: ['budgets-detail'] });
+              }}
             />
           )}
 
@@ -1400,105 +1423,6 @@ function CombosView({
             </div>
           )}
         </div>
-      </div>
-    </div>
-  );
-}
-
-function BudgetsView({
-  budgets,
-  connections,
-  onRefresh,
-}: {
-  budgets: OverviewData['budgets'];
-  connections: OverviewData['connections'];
-  onRefresh: () => void;
-}) {
-  const [scopeKind, setScopeKind] = useState<'account' | 'global'>('account');
-  const [scopeId, setScopeId] = useState(connections[0]?.id ?? '*');
-  const [limit, setLimit] = useState('1000000');
-
-  return (
-    <div className="space-y-4">
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-        <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">Add Hard Token Limit</h3>
-        <div className="flex flex-wrap gap-2">
-          <select
-            value={scopeKind}
-            onChange={(e) => setScopeKind(e.target.value as 'account' | 'global')}
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs"
-          >
-            <option value="account">Account</option>
-            <option value="global">Global</option>
-          </select>
-          <input
-            value={scopeKind === 'global' ? '*' : scopeId}
-            onChange={(e) => setScopeId(e.target.value)}
-            placeholder="Connection ID or *"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs"
-          />
-          <input
-            type="number"
-            value={limit}
-            onChange={(e) => setLimit(e.target.value)}
-            placeholder="Daily token limit"
-            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs"
-          />
-          <button
-            onClick={async () => {
-              await apiFetch('/api/admin/budgets', {
-                method: 'POST',
-                body: JSON.stringify({
-                  scopeKind,
-                  scopeId: scopeKind === 'global' ? '*' : scopeId,
-                  mode: 'hard',
-                  drainAt: 0.85,
-                  windows: [
-                    { id: 'daily-hard', kind: 'calendar', unit: 'tokens', limit: Number(limit), calendarPeriod: 'day', resetTimeUtc: '00:00' },
-                  ],
-                }),
-              });
-              toast.success('Hard token limit saved');
-              onRefresh();
-            }}
-            className="omni-press rounded-lg bg-red-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-500"
-          >
-            Save Hard Limit
-          </button>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {budgets.map((b) => (
-          <div key={b.id} className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-mono font-semibold text-zinc-100">
-                {b.scopeKind}:{b.scopeId}
-              </span>
-              <button
-                onClick={async () => {
-                  await apiFetch(`/api/admin/budgets/${b.id}`, { method: 'DELETE' });
-                  onRefresh();
-                }}
-                className="text-zinc-500 hover:text-red-400"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="mt-2 space-y-1 text-zinc-400">
-              {b.windows.map((w) => (
-                <div key={w.id} className="flex justify-between font-mono text-[11px]">
-                  <span>
-                    {w.id} ({w.kind})
-                  </span>
-                  <span>
-                    {formatCompact(w.limit)} {w.unit}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        ))}
       </div>
     </div>
   );

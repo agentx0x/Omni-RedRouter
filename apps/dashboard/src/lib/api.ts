@@ -1,5 +1,84 @@
 import { useEffect, useState } from 'react';
 
+export interface BudgetWindowSpec {
+  id: string;
+  kind: 'rate' | 'rolling' | 'calendar' | 'concurrency';
+  unit: 'tokens' | 'requests' | 'usd' | 'concurrent';
+  limit: number;
+  periodSeconds?: number;
+  calendarPeriod?: 'day' | 'week' | 'month';
+  resetTimeUtc?: string;
+}
+
+export interface BudgetWindowStatus {
+  scopeKey: string;
+  windowId: string;
+  kind: string;
+  unit: string;
+  mode: 'hard' | 'soft';
+  used: number;
+  reserved: number;
+  remaining: number;
+  limit: number;
+  utilization: number;
+  resetAt: number | null;
+  isDraining: boolean;
+  isCapped: boolean;
+  projectedExhaustionAt?: number | null;
+}
+
+export interface BudgetAccountBreakdownItem {
+  connectionId: string;
+  label: string;
+  priority: number;
+  enabled: boolean;
+  status: string;
+  state: 'active' | 'draining' | 'capped' | 'standby' | 'disabled';
+  maxUtilization: number;
+  windows: BudgetWindowStatus[];
+}
+
+export interface EnrichedBudgetItem {
+  id: string;
+  scopeKind: string;
+  scopeId: string;
+  mode: 'hard' | 'soft';
+  drainAt: number;
+  enabled: boolean;
+  windows: BudgetWindowSpec[];
+  statuses: BudgetWindowStatus[];
+  display?: {
+    title: string;
+    subtitle: string;
+    providerId?: string;
+    providerName?: string;
+    providerColor?: string;
+    connectionId?: string;
+    accountLabel?: string;
+    modelId?: string;
+    scopeBadge: string;
+  };
+  accountBreakdown?: BudgetAccountBreakdownItem[];
+  allCapped?: boolean;
+}
+
+export interface DefaultGuardItem {
+  id: string;
+  connectionId: string;
+  providerId: string;
+  providerName: string;
+  providerColor?: string;
+  accountLabel: string;
+  windows: BudgetWindowSpec[];
+  statuses: BudgetWindowStatus[];
+}
+
+export interface BudgetsResponse {
+  budgets: EnrichedBudgetItem[];
+  defaultGuards: DefaultGuardItem[];
+  globalFreeze: boolean;
+}
+
 export interface OverviewData {
   stats: {
     requests: number;
@@ -36,15 +115,8 @@ export interface OverviewData {
       isDraining: boolean;
     }>;
   }>;
-  budgets: Array<{
-    id: string;
-    scopeKind: string;
-    scopeId: string;
-    mode: 'hard' | 'soft';
-    drainAt: number;
-    windows: Array<{ id: string; kind: string; unit: string; limit: number }>;
-    statuses: Array<{ windowId: string; used: number; reserved: number; limit: number; utilization: number }>;
-  }>;
+  budgets: EnrichedBudgetItem[];
+  globalFreeze?: boolean;
   openBreakers: Array<{ key: string; state: { lastErrorClass?: string; openUntil: number } }>;
   recentLogs: Array<{
     id: string;
