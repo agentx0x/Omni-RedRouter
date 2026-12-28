@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
+import { z } from 'zod';
 import {
   classifyAutoModel,
   compileYamlProvider,
@@ -12,8 +13,9 @@ import {
   ResponseCache,
   type ExecutionSummary,
   type IREvent,
+  type WindowStatus,
 } from '@omni/core';
-import { signSessionToken, verifySessionToken } from '@omni/db';
+import { signSessionToken, verifySessionToken, type BudgetRecord } from '@omni/db';
 import { applyMiddlewarePipeline } from '@omni/middleware';
 import {
   collectAnthropicJsonResponse,
@@ -34,9 +36,281 @@ import {
 import { generateWorkBuddyClientConfig } from '@omni/providers-builtin';
 import type { OmniRuntime } from './runtime.ts';
 
+const BudgetWindowSchema = z.object({
+  id: z.string().min(1).max(64),
+  kind: z.enum(['rate', 'rolling', 'calendar', 'concurrency']),
+  unit: z.enum(['tokens', 'requests', 'usd', 'concurrent']),
+  limit: z.number().positive(),
+  periodSeconds: z.number().positive().optional(),
+  calendarPeriod: z.enum(['day', 'week', 'month']).optional(),
+  resetTimeUtc: z
+    .string()
+    .regex(/^\d{2}:\d{2}$/)
+    .optional(),
+});
+
+const ScopeKindSchema = z.enum([
+  'account',
+  'account_model',
+  'provider_each',
+  'provider',
+  'model',
+  'apikey',
+  'endpoint',
+  'combo',
+  'global',
+]);
+
+const UpsertBudgetSchema = z.object({
+  id: z.string().min(1).optional(),
+  scopeKind: ScopeKindSchema,
+  scopeId: z.string().min(1),
+  models: z.array(z.string().min(1)).optional(),
+  mode: z.enum(['hard', 'soft']).optional(),
+  drainAt: z.number().min(0.1).max(1).optional(),
+  windows: z.array(BudgetWindowSchema).min(1),
+  enabled: z.boolean().optional(),
+});
+
+const PatchBudgetSchema = z.object({
+  scopeKind: ScopeKindSchema.optional(),
+  scopeId: z.string().min(1).optional(),
+  mode: z.enum(['hard', 'soft']).optional(),
+  drainAt: z.number().min(0.1).max(1).optional(),
+  windows: z.array(BudgetWindowSchema).min(1).optional(),
+  enabled: z.boolean().optional(),
+});
+
+const FreezeSchema = z.object({
+  frozen: z.boolean(),
+});
+
 export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?: string; requireApiKey?: boolean } = {}) {
   const app = new Hono();
   app.use('*', cors());
+
+  const buildEnrichedBudgets = (now = Date.now()) => {
+    const allConns = runtime.repos.listConnections();
+    const connById = new Map(allConns.map((c) => [c.id, c]));
+    const apiKeyById = new Map(runtime.repos.listApiKeys().map((k) => [k.id, k]));
+    const endpointById = new Map(runtime.repos.listEndpoints().map((e) => [e.id, e]));
+    const allBudgets = runtime.repos.listBudgets();
+
+    const getProviderMeta = (providerId?: string) => {
+      if (!providerId) return { name: undefined as string | undefined, color: undefined as string | undefined };
+      const mod = runtime.registry.get(providerId);
+      return { name: mod?.manifest.name ?? providerId, color: mod?.manifest.color };
+    };
+
+    const enriched = allBudgets.map((b: BudgetRecord) => {
+      let providerId: string | undefined;
+      let connectionId: string | undefined;
+      let accountLabel: string | undefined;
+      let modelId: string | undefined;
+      let title = `${b.scopeKind}:${b.scopeId}`;
+      let subtitle = '';
+      let scopeBadge: string = b.scopeKind;
+
+      if (b.scopeKind === 'provider_each') {
+        const sep = b.scopeId.indexOf('::');
+        providerId = sep >= 0 ? b.scopeId.slice(0, sep) : b.scopeId;
+        modelId = sep >= 0 ? b.scopeId.slice(sep + 2) : undefined;
+        const pm = getProviderMeta(providerId);
+        const count = allConns.filter((c) => c.providerId === providerId).length;
+        title = pm.name ?? providerId;
+        subtitle = `Each account (${count} connected)`;
+        scopeBadge = 'Each Account';
+      } else if (b.scopeKind === 'account_model') {
+        const sep = b.scopeId.indexOf('::');
+        connectionId = sep >= 0 ? b.scopeId.slice(0, sep) : b.scopeId;
+        modelId = sep >= 0 ? b.scopeId.slice(sep + 2) : undefined;
+        const conn = connById.get(connectionId);
+        providerId = conn?.providerId;
+        accountLabel = conn?.label ?? connectionId;
+        const pm = getProviderMeta(providerId);
+        title = `${pm.name ?? providerId ?? 'Account'} · ${accountLabel}`;
+        subtitle = 'Specific account & model';
+        scopeBadge = 'Account + Model';
+      } else if (b.scopeKind === 'account') {
+        connectionId = b.scopeId;
+        const conn = connById.get(connectionId);
+        providerId = conn?.providerId;
+        accountLabel = conn?.label ?? connectionId;
+        const pm = getProviderMeta(providerId);
+        title = `${pm.name ?? providerId ?? 'Account'} · ${accountLabel}`;
+        subtitle = 'All models on this account';
+        scopeBadge = 'Account';
+      } else if (b.scopeKind === 'provider') {
+        providerId = b.scopeId;
+        const pm = getProviderMeta(providerId);
+        const count = allConns.filter((c) => c.providerId === providerId).length;
+        title = pm.name ?? providerId;
+        subtitle = `Shared pool across ${count} account(s)`;
+        scopeBadge = 'Shared Pool';
+      } else if (b.scopeKind === 'model') {
+        const slash = b.scopeId.indexOf('/');
+        providerId = slash > 0 ? b.scopeId.slice(0, slash) : undefined;
+        modelId = slash > 0 ? b.scopeId.slice(slash + 1) : b.scopeId;
+        const pm = getProviderMeta(providerId);
+        title = pm.name ? `${pm.name} · Shared Model Pool` : 'Shared Model Pool';
+        subtitle = 'Combined limit across all accounts';
+        scopeBadge = 'Shared Model';
+      } else if (b.scopeKind === 'apikey') {
+        const key = apiKeyById.get(b.scopeId);
+        title = key ? `API Key · ${key.label}` : `API Key · ${b.scopeId}`;
+        subtitle = key ? `${key.keyPrefix}...` : 'Virtual API key';
+        scopeBadge = 'API Key';
+      } else if (b.scopeKind === 'endpoint') {
+        const ep = endpointById.get(b.scopeId);
+        title = ep ? `Endpoint · ${ep.name}` : `Endpoint · ${b.scopeId}`;
+        subtitle = ep ? `/e/${ep.slug}` : 'Custom endpoint';
+        scopeBadge = 'Endpoint';
+      } else if (b.scopeKind === 'global') {
+        title = 'Global Gateway Ceiling';
+        subtitle = 'Applies to all providers & accounts';
+        scopeBadge = 'Global';
+      }
+
+      const pm = getProviderMeta(providerId);
+      let statuses: WindowStatus[] = [];
+      let accountBreakdown: Array<{
+        connectionId: string;
+        label: string;
+        priority: number;
+        enabled: boolean;
+        status: string;
+        state: 'active' | 'draining' | 'capped' | 'standby' | 'disabled';
+        maxUtilization: number;
+        windows: WindowStatus[];
+      }> = [];
+      let allCapped = false;
+
+      if (b.scopeKind === 'provider_each' && providerId) {
+        const providerConns = allConns
+          .filter((c) => c.providerId === providerId)
+          .sort((a, z) => a.priority - z.priority || a.createdAt - z.createdAt);
+
+        let assignedActive = false;
+        accountBreakdown = providerConns.map((conn) => {
+          const sk = modelId ? `account_model:${conn.id}::${modelId}` : `account:${conn.id}`;
+          const ws = b.enabled ? runtime.budget.getScopeStatuses(sk, now).filter((w) => b.windows.some((bw) => bw.id === w.windowId)) : [];
+          const maxUtil = ws.length > 0 ? Math.max(...ws.map((w) => w.utilization)) : 0;
+          const isCapped = b.mode === 'hard' && ws.some((w) => w.isCapped);
+          const isDraining = ws.some((w) => w.isDraining);
+          let state: 'active' | 'draining' | 'capped' | 'standby' | 'disabled';
+          if (!conn.enabled || conn.status === 'disabled') {
+            state = 'disabled';
+          } else if (isCapped) {
+            state = 'capped';
+          } else if (!assignedActive) {
+            assignedActive = true;
+            state = isDraining ? 'draining' : 'active';
+          } else {
+            state = isDraining ? 'draining' : 'standby';
+          }
+          return {
+            connectionId: conn.id,
+            label: conn.label,
+            priority: conn.priority,
+            enabled: conn.enabled,
+            status: conn.status,
+            state,
+            maxUtilization: maxUtil,
+            windows: ws,
+          };
+        });
+
+        const enabledAccounts = accountBreakdown.filter((a) => a.state !== 'disabled');
+        allCapped = b.enabled && b.mode === 'hard' && enabledAccounts.length > 0 && enabledAccounts.every((a) => a.state === 'capped');
+
+        statuses = b.windows.map((win) => {
+          const matching = enabledAccounts
+            .map((a) => a.windows.find((w) => w.windowId === win.id))
+            .filter((w): w is WindowStatus => Boolean(w));
+          const count = Math.max(1, enabledAccounts.length);
+          const used = matching.reduce((s, w) => s + w.used, 0);
+          const reserved = matching.reduce((s, w) => s + w.reserved, 0);
+          const poolLimit = win.limit * count;
+          const remaining = matching.length > 0 ? matching.reduce((s, w) => s + w.remaining, 0) : poolLimit;
+          const resetAt = matching.map((w) => w.resetAt).find((r) => r != null) ?? null;
+          const proj = matching
+            .map((w) => w.projectedExhaustionAt)
+            .filter((p): p is number => typeof p === 'number')
+            .sort((a, z) => a - z)[0] ?? null;
+          return {
+            scopeKey: `${b.scopeKind}:${b.scopeId}`,
+            windowId: win.id,
+            kind: win.kind,
+            unit: win.unit,
+            mode: b.mode,
+            used,
+            reserved,
+            remaining,
+            limit: poolLimit,
+            utilization: poolLimit > 0 ? (used + reserved) / poolLimit : 0,
+            resetAt,
+            isDraining: enabledAccounts.length > 0 && enabledAccounts.every((a) => a.state === 'draining' || a.state === 'capped'),
+            isCapped: allCapped,
+            projectedExhaustionAt: proj,
+          };
+        });
+      } else {
+        statuses = b.enabled ? runtime.budget.getScopeStatuses(`${b.scopeKind}:${b.scopeId}`, now) : [];
+        allCapped = b.enabled && b.mode === 'hard' && statuses.some((s) => s.isCapped);
+      }
+
+      return {
+        ...b,
+        display: {
+          title,
+          subtitle,
+          providerId,
+          providerName: pm.name,
+          providerColor: pm.color,
+          connectionId,
+          accountLabel,
+          modelId,
+          scopeBadge,
+        },
+        statuses,
+        accountBreakdown,
+        allCapped,
+      };
+    });
+
+    // Built-in provider defaults currently active (connections without explicit whole-account override)
+    const explicitAccountIds = new Set<string>();
+    for (const b of allBudgets) {
+      if (!b.enabled) continue;
+      for (const sk of runtime.expandBudgetScopeKeys(b)) {
+        if (sk.startsWith('account:')) explicitAccountIds.add(sk.slice(8));
+      }
+    }
+    const defaultGuards = allConns
+      .filter((conn) => !explicitAccountIds.has(conn.id))
+      .flatMap((conn) => {
+        const mod = runtime.registry.get(conn.providerId);
+        if (!mod?.manifest.defaultBudgets || mod.manifest.defaultBudgets.length === 0) return [];
+        return [
+          {
+            id: `default_${conn.id}`,
+            connectionId: conn.id,
+            providerId: conn.providerId,
+            providerName: mod.manifest.name,
+            providerColor: mod.manifest.color,
+            accountLabel: conn.label,
+            windows: mod.manifest.defaultBudgets,
+            statuses: runtime.budget.getScopeStatuses(`account:${conn.id}`, now),
+          },
+        ];
+      });
+
+    return {
+      budgets: enriched,
+      defaultGuards,
+      globalFreeze: runtime.isGlobalFrozen(),
+    };
+  };
 
   // --- Health ---
   app.get('/api/health', (c) => {
@@ -71,6 +345,12 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   };
 
   const handleOpenAIChat = async (c: import('hono').Context, slug: string) => {
+    if (runtime.isGlobalFrozen()) {
+      return c.json(
+        { error: { message: 'Traffic is paused by Global Emergency Freeze in Token Limits.', type: 'gateway_frozen' } },
+        503
+      );
+    }
     const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
     if (ep.surfaces && ep.surfaces.openai === false) {
       return c.json({ error: { message: `OpenAI Chat surface is disabled on endpoint "${ep.slug}"`, type: 'surface_disabled' } }, 403);
@@ -129,6 +409,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       budget: runtime.budget,
       breakers: runtime.breakers,
       sessionId: irReq.metadata.sessionId,
+      apiKeyId: auth.apiKeyId,
+      endpointId: ep.id,
     });
 
     const onSummary = (summary: ExecutionSummary) => {
@@ -158,6 +440,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     const events = executePlan({
       request: irReq,
       candidates: plan.candidates,
+      planSkipped: plan.skipped,
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
@@ -215,6 +498,12 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   };
 
   const handleAnthropicMessages = async (c: import('hono').Context, slug: string) => {
+    if (runtime.isGlobalFrozen()) {
+      return c.json(
+        { type: 'error', error: { type: 'gateway_frozen', message: 'Traffic is paused by Global Emergency Freeze in Token Limits.' } },
+        503
+      );
+    }
     const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
     if (ep.surfaces && ep.surfaces.anthropic === false) {
       return c.json({ type: 'error', error: { type: 'permission_error', message: `Anthropic Messages surface is disabled on endpoint "${ep.slug}"` } }, 403);
@@ -273,6 +562,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       budget: runtime.budget,
       breakers: runtime.breakers,
       sessionId: irReq.metadata.sessionId,
+      apiKeyId: auth.apiKeyId,
+      endpointId: ep.id,
     });
 
     const onSummary = (summary: ExecutionSummary) => {
@@ -302,6 +593,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     const events = executePlan({
       request: irReq,
       candidates: plan.candidates,
+      planSkipped: plan.skipped,
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
@@ -382,6 +674,12 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
 
   // --- OpenAI Responses Surface (/v1/responses & /e/:slug/v1/responses) ---
   const handleResponses = async (c: import('hono').Context, slug: string) => {
+    if (runtime.isGlobalFrozen()) {
+      return c.json(
+        { error: { message: 'Traffic is paused by Global Emergency Freeze in Token Limits.', type: 'gateway_frozen' } },
+        503
+      );
+    }
     const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
     if (ep.surfaces && ep.surfaces.responses === false && ep.slug !== 'default') {
       return c.json({ error: { message: `OpenAI Responses surface is disabled on endpoint "${ep.slug}"`, type: 'surface_disabled' } }, 403);
@@ -402,10 +700,13 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       registry: runtime.registry,
       budget: runtime.budget,
       breakers: runtime.breakers,
+      apiKeyId: auth.apiKeyId,
+      endpointId: ep.id,
     });
     const events = executePlan({
       request: mw.request,
       candidates: plan.candidates,
+      planSkipped: plan.skipped,
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
@@ -438,6 +739,12 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
 
   // --- Google Gemini v1beta Surface (/v1beta/models/:modelAction) ---
   app.post('/v1beta/models/:modelAction', async (c) => {
+    if (runtime.isGlobalFrozen()) {
+      return c.json(
+        { error: { message: 'Traffic is paused by Global Emergency Freeze in Token Limits.', status: 'UNAVAILABLE' } },
+        503
+      );
+    }
     const raw = c.req.param('modelAction');
     const [modelPart = '', action = 'generateContent'] = raw.split(':');
     const isStream = action === 'streamGenerateContent';
@@ -451,10 +758,12 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       registry: runtime.registry,
       budget: runtime.budget,
       breakers: runtime.breakers,
+      endpointId: ep.id,
     });
     const events = executePlan({
       request: irReq,
       candidates: plan.candidates,
+      planSkipped: plan.skipped,
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
@@ -674,10 +983,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
         snapshots,
       };
     });
-    const budgets = runtime.repos.listBudgets().map((b) => ({
-      ...b,
-      statuses: runtime.budget.getScopeStatuses(`${b.scopeKind}:${b.scopeId}`, now),
-    }));
+    const { budgets, globalFreeze } = buildEnrichedBudgets(now);
     const recentLogs = runtime.repos.listRequestLogs(30);
     const mem = process.memoryUsage();
     return c.json({
@@ -686,6 +992,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       series,
       connections,
       budgets,
+      globalFreeze,
       openBreakers: runtime.breakers.listOpen(now),
       recentLogs,
       system: {
@@ -943,19 +1250,103 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
 
   // --- Budgets ---
   app.get('/api/admin/budgets', (c) => {
-    const now = Date.now();
-    const list = runtime.repos.listBudgets().map((b) => ({
-      ...b,
-      statuses: runtime.budget.getScopeStatuses(`${b.scopeKind}:${b.scopeId}`, now),
-    }));
-    return c.json({ budgets: list });
+    return c.json(buildEnrichedBudgets(Date.now()));
   });
+
   app.post('/api/admin/budgets', async (c) => {
-    const body = (await c.req.json()) as Parameters<typeof runtime.repos.upsertBudget>[0];
-    const saved = runtime.repos.upsertBudget(body);
+    const parsed = UpsertBudgetSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid budget payload', details: parsed.error.flatten() }, 400);
+    }
+    const body = parsed.data;
+    const cleanedModels = (body.models ?? []).map((m) => m.trim()).filter(Boolean);
+    const saved: BudgetRecord[] = [];
+
+    if (cleanedModels.length > 0 && !body.id) {
+      for (const m of cleanedModels) {
+        let scopeKind = body.scopeKind;
+        let scopeId = body.scopeId;
+        if (scopeKind === 'provider_each') {
+          const baseProvider = scopeId.split('::')[0] ?? scopeId;
+          scopeId = `${baseProvider}::${m}`;
+        } else if (scopeKind === 'account' || scopeKind === 'account_model') {
+          const baseConn = scopeId.split('::')[0] ?? scopeId;
+          scopeKind = 'account_model';
+          scopeId = `${baseConn}::${m}`;
+        } else if (scopeKind === 'provider' || scopeKind === 'model') {
+          const baseProvider = scopeId.split('/')[0] ?? scopeId;
+          scopeKind = 'model';
+          scopeId = `${baseProvider}/${m}`;
+        }
+        saved.push(
+          runtime.repos.upsertBudget({
+            scopeKind,
+            scopeId,
+            mode: body.mode,
+            drainAt: body.drainAt,
+            windows: body.windows,
+            enabled: body.enabled,
+          })
+        );
+      }
+    } else {
+      let scopeKind = body.scopeKind;
+      let scopeId = body.scopeId;
+      const singleModel = cleanedModels[0];
+      if (singleModel) {
+        if (scopeKind === 'provider_each') {
+          scopeId = `${scopeId.split('::')[0] ?? scopeId}::${singleModel}`;
+        } else if (scopeKind === 'account' || scopeKind === 'account_model') {
+          scopeKind = 'account_model';
+          scopeId = `${scopeId.split('::')[0] ?? scopeId}::${singleModel}`;
+        } else if (scopeKind === 'provider' || scopeKind === 'model') {
+          scopeKind = 'model';
+          scopeId = `${scopeId.split('/')[0] ?? scopeId}/${singleModel}`;
+        }
+      }
+      saved.push(
+        runtime.repos.upsertBudget({
+          id: body.id,
+          scopeKind,
+          scopeId,
+          mode: body.mode,
+          drainAt: body.drainAt,
+          windows: body.windows,
+          enabled: body.enabled,
+        })
+      );
+    }
+
     runtime.syncBudgetsFromDb();
-    return c.json({ budget: saved }, 201);
+    return c.json({ budget: saved[0], budgets: saved }, 201);
   });
+
+  app.patch('/api/admin/budgets/:id', async (c) => {
+    const parsed = PatchBudgetSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid budget patch', details: parsed.error.flatten() }, 400);
+    }
+    const updated = runtime.repos.patchBudget(c.req.param('id'), parsed.data);
+    if (!updated) return c.json({ error: 'Budget not found' }, 404);
+    runtime.syncBudgetsFromDb();
+    return c.json({ budget: updated });
+  });
+
+  app.post('/api/admin/budgets/:id/reset', (c) => {
+    const ok = runtime.resetBudgetScope(c.req.param('id'));
+    if (!ok) return c.json({ error: 'Budget not found' }, 404);
+    return c.json({ ok: true, ...buildEnrichedBudgets(Date.now()) });
+  });
+
+  app.post('/api/admin/budgets/freeze', async (c) => {
+    const parsed = FreezeSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid freeze payload' }, 400);
+    }
+    runtime.setGlobalFrozen(parsed.data.frozen);
+    return c.json({ ok: true, frozen: parsed.data.frozen });
+  });
+
   app.delete('/api/admin/budgets/:id', (c) => {
     const ok = runtime.repos.deleteBudget(c.req.param('id'));
     runtime.syncBudgetsFromDb();

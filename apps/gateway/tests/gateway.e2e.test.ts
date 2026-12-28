@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createGatewayApp } from '../src/app.ts';
 import { OmniRuntime } from '../src/runtime.ts';
@@ -102,5 +105,179 @@ describe('@omni/gateway E2E', () => {
     expect(ov.stats.failovers).toBe(1);
 
     runtime.close();
+  });
+
+  it('enforces per-account model hard caps with auto-failover, 429 hard stop, SQLite restart persistence, manual reset, pause, and global freeze', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-budget-e2e-'));
+    const servedTokens: string[] = [];
+
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      const auth = headers.get('authorization') ?? '';
+      const which = auth.includes('wb_tok_1') ? 'acct1' : auth.includes('wb_tok_2') ? 'acct2' : 'unknown';
+      servedTokens.push(which);
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+      const model = String(reqBody.model ?? 'glm-5');
+      if (!reqBody.stream) {
+        return new Response(
+          JSON.stringify({
+            id: `chat_${servedTokens.length}`,
+            model,
+            choices: [{ index: 0, message: { role: 'assistant', content: `Reply from ${which}` }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 100, completion_tokens: 150 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const sse =
+        `data: ${JSON.stringify({ id: `chat_${servedTokens.length}`, model, choices: [{ index: 0, delta: { content: `Reply from ${which}` } }] })}\n\n` +
+        `data: ${JSON.stringify({ id: `chat_${servedTokens.length}`, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 150 } })}\n\n` +
+        'data: [DONE]\n\n';
+      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    };
+
+    let runtime: OmniRuntime | null = null;
+    try {
+      runtime = new OmniRuntime({ dataDir: tmpDir, watchPlugins: false, fetchImpl: mockFetch });
+      let app = createGatewayApp(runtime, { requireApiKey: false });
+
+      // 1. Add 2 WorkBuddy accounts
+      await app.request('/api/admin/connections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerId: 'workbuddy', label: 'WB Primary', priority: 1, credential: { region: 'intl', apiKey: 'wb_tok_1' } }),
+      });
+      await app.request('/api/admin/connections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerId: 'workbuddy', label: 'WB Backup', priority: 2, credential: { region: 'intl', apiKey: 'wb_tok_2' } }),
+      });
+
+      // 2. Create a `provider_each` hard cap of 300 tokens/day on `glm-5`
+      const bRes = await app.request('/api/admin/budgets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scopeKind: 'provider_each',
+          scopeId: 'workbuddy',
+          models: ['glm-5'],
+          mode: 'hard',
+          drainAt: 0.8,
+          windows: [{ id: 'daily-hard', kind: 'calendar', unit: 'tokens', limit: 300, calendarPeriod: 'day', resetTimeUtc: '00:00' }],
+        }),
+      });
+      expect(bRes.status).toBe(201);
+      const bCreated = (await bRes.json()) as { budgets: Array<{ id: string; scopeId: string }> };
+      const budgetId = bCreated.budgets[0]!.id;
+      expect(bCreated.budgets[0]!.scopeId).toBe('workbuddy::glm-5');
+
+      // 3. Check enriched GET /api/admin/budgets has provider name, model, and account breakdown
+      const listRes = await app.request('/api/admin/budgets');
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        globalFreeze: boolean;
+        budgets: Array<{
+          id: string;
+          display: { providerName?: string; modelId?: string };
+          accountBreakdown: Array<{ label: string; state: string }>;
+          allCapped: boolean;
+        }>;
+      };
+      expect(listJson.globalFreeze).toBe(false);
+      expect(listJson.budgets[0]!.display.providerName).toContain('WorkBuddy');
+      expect(listJson.budgets[0]!.display.modelId).toBe('glm-5');
+      expect(listJson.budgets[0]!.accountBreakdown.length).toBe(2);
+
+      // 4. Call #1 -> WB Primary (uses 250 / 300 -> capped!)
+      const c1 = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'workbuddy/glm-5', stream: false, max_tokens: 200, messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(c1.status).toBe(200);
+      expect(servedTokens).toEqual(['acct1']);
+
+      // 5. Call #2 -> auto-fails over to WB Backup!
+      const c2 = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'workbuddy/glm-5', stream: false, max_tokens: 200, messages: [{ role: 'user', content: 'hi again' }] }),
+      });
+      expect(c2.status).toBe(200);
+      expect(servedTokens).toEqual(['acct1', 'acct2']);
+
+      // 6. Call #3 -> ALL accounts capped -> strict 429 hard stop!
+      const c3 = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'workbuddy/glm-5', stream: false, max_tokens: 200, messages: [{ role: 'user', content: 'third' }] }),
+      });
+      expect(c3.status).toBe(429);
+      expect(servedTokens).toEqual(['acct1', 'acct2']);
+
+      // 7. Restart runtime on same SQLite DB -> still hard-capped (429)!
+      runtime.close();
+      runtime = new OmniRuntime({ dataDir: tmpDir, watchPlugins: false, fetchImpl: mockFetch });
+      app = createGatewayApp(runtime, { requireApiKey: false });
+
+      const c4AfterRestart = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'workbuddy/glm-5', stream: false, max_tokens: 200, messages: [{ role: 'user', content: 'after restart' }] }),
+      });
+      expect(c4AfterRestart.status).toBe(429);
+
+      // 8. Manual reset restores capacity immediately
+      const resetRes = await app.request(`/api/admin/budgets/${budgetId}/reset`, { method: 'POST' });
+      expect(resetRes.status).toBe(200);
+      const c5AfterReset = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'workbuddy/glm-5', stream: false, max_tokens: 200, messages: [{ role: 'user', content: 'after reset' }] }),
+      });
+      expect(c5AfterReset.status).toBe(200);
+
+      // 9. Global Emergency Freeze blocks with 503 until unfrozen
+      const freezeRes = await app.request('/api/admin/budgets/freeze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frozen: true }),
+      });
+      expect(freezeRes.status).toBe(200);
+      const frozenCall = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'workbuddy/glm-5', stream: false, messages: [{ role: 'user', content: 'frozen' }] }),
+      });
+      expect(frozenCall.status).toBe(503);
+
+      await app.request('/api/admin/budgets/freeze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frozen: false }),
+      });
+
+      // 10. Pause budget via PATCH
+      const patchRes = await app.request(`/api/admin/budgets/${budgetId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(patchRes.status).toBe(200);
+
+      runtime.close();
+      runtime = null;
+    } finally {
+      try {
+        runtime?.close();
+      } catch {
+        // ignore close error
+      }
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore transient Windows SQLite lock cleanup
+      }
+    }
   });
 });
