@@ -5,6 +5,7 @@ import { Command } from 'cmdk';
 import { toast } from 'sonner';
 import {
   Activity,
+  ChevronDown,
   Cpu,
   Gauge,
   GitBranch,
@@ -23,6 +24,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -38,6 +40,7 @@ import { RouteFlowBuilder } from './components/RouteFlowBuilder';
 import { TranslatorWorkbench } from './components/TranslatorWorkbench';
 import { SettingsView } from './components/SettingsView';
 import { ProviderCard } from './components/ProviderCard';
+import { ConnectedAccountCard } from './components/ConnectedAccountCard';
 import { ThemeToggle, useTheme } from './components/ThemeToggle';
 
 type NavTab = 'overview' | 'providers' | 'combos' | 'endpoints' | 'budgets' | 'translator' | 'playground' | 'settings';
@@ -634,6 +637,10 @@ function ProvidersView({
   onRefresh: () => void;
 }) {
   const [search, setSearch] = useState('');
+  const [tierFilter, setTierFilter] = useState<'all' | 'connected' | 'free' | 'cheap' | 'subscription' | 'cloud' | 'custom'>('all');
+  const [accountsCollapsed, setAccountsCollapsed] = useState(false);
+  const [groupAccounts, setGroupAccounts] = useState(false);
+  const [testAllTick, setTestAllTick] = useState(0);
   const [addingProvider, setAddingProvider] = useState<ProviderItem | null>(null);
   const [yamlModal, setYamlModal] = useState(false);
   const [yamlText, setYamlText] = useState(
@@ -642,18 +649,84 @@ function ProvidersView({
   const [label, setLabel] = useState('');
   const [fields, setFields] = useState<Record<string, string>>({});
 
+  const filterCounts = useMemo(() => {
+    const counts = {
+      all: providers.length,
+      connected: 0,
+      free: 0,
+      cheap: 0,
+      subscription: 0,
+      cloud: 0,
+      custom: 0,
+    };
+    for (const p of providers) {
+      if (p.accountsCount > 0) counts.connected += 1;
+      const t = p.manifest.tier.toLowerCase();
+      if (t === 'free') counts.free += 1;
+      else if (t === 'cheap') counts.cheap += 1;
+      else if (t === 'subscription') counts.subscription += 1;
+      else if (t === 'cloud') counts.cloud += 1;
+      if (p.source !== 'builtin') counts.custom += 1;
+    }
+    return counts;
+  }, [providers]);
+
   const sorted = useMemo(() => {
-    const q = search.toLowerCase();
+    const q = search.trim().toLowerCase();
     const priorityIds = ['workbuddy', 'inferway', 'anthropic', 'openai', 'glm', 'minimax', 'kimi', 'kiro', 'opencode'];
     return providers
-      .filter((p) => !q || p.manifest.name.toLowerCase().includes(q) || p.manifest.id.toLowerCase().includes(q))
+      .filter((p) => {
+        if (q && !p.manifest.name.toLowerCase().includes(q) && !p.manifest.id.toLowerCase().includes(q)) {
+          return false;
+        }
+        const t = p.manifest.tier.toLowerCase();
+        if (tierFilter === 'connected') return p.accountsCount > 0;
+        if (tierFilter === 'free') return t === 'free';
+        if (tierFilter === 'cheap') return t === 'cheap';
+        if (tierFilter === 'subscription') return t === 'subscription';
+        if (tierFilter === 'cloud') return t === 'cloud';
+        if (tierFilter === 'custom') return p.source !== 'builtin';
+        return true;
+      })
       .sort((a, b) => {
+        // Keep connected providers slightly elevated when browsing all without search
+        if (tierFilter === 'all' && !q && (a.accountsCount > 0) !== (b.accountsCount > 0)) {
+          return a.accountsCount > 0 ? -1 : 1;
+        }
         const ia = priorityIds.indexOf(a.manifest.id);
         const ib = priorityIds.indexOf(b.manifest.id);
         if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
         return a.manifest.name.localeCompare(b.manifest.name);
       });
-  }, [providers, search]);
+  }, [providers, search, tierFilter]);
+
+  const connectionHealthSummary = useMemo(() => {
+    let healthy = 0;
+    let degraded = 0;
+    const providerIds = new Set<string>();
+    for (const c of connections) {
+      providerIds.add(c.providerId);
+      if (c.lastError || !c.enabled || c.status.toLowerCase() !== 'healthy') degraded += 1;
+      else healthy += 1;
+    }
+    return { healthy, degraded, providerCount: providerIds.size };
+  }, [connections]);
+
+  const groupedConnections = useMemo(() => {
+    const map = new Map<string, OverviewData['connections']>();
+    for (const c of connections) {
+      const list = map.get(c.providerId) ?? [];
+      list.push(c);
+      map.set(c.providerId, list);
+    }
+    return Array.from(map.entries());
+  }, [connections]);
+
+  const providerNameById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const p of providers) m.set(p.manifest.id, p.manifest.name);
+    return m;
+  }, [providers]);
 
   const handleSaveAccount = async () => {
     if (!addingProvider) return;
@@ -692,96 +765,244 @@ function ProvidersView({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search 100+ built-in & plugin providers (WorkBuddy, Inferway, GLM, OpenRouter...)"
-          className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900/90 px-3.5 py-2.5 text-sm outline-none focus:border-red-500/60"
-        />
-        <div className="flex gap-2">
-          <button
-            onClick={async () => {
-              await apiFetch('/api/admin/plugins/reload', { method: 'POST' });
-              toast.success('Reloaded plugins/ directory');
-              onRefresh();
-            }}
-            className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-700"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> Reload Plugins
-          </button>
-          <button
-            onClick={() => setYamlModal(true)}
-            className="omni-press inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white hover:bg-red-500"
-          >
-            <Plus className="h-3.5 w-3.5" /> Add Custom YAML Provider
-          </button>
+      {/* Command Bar + Tier Filters */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="relative w-full max-w-md">
+            <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search 100+ built-in & plugin providers (WorkBuddy, Inferway, GLM...)"
+              className="w-full rounded-xl border border-zinc-800 bg-zinc-900/90 py-2.5 pr-9 pl-10 text-sm outline-none transition-colors focus:border-red-500/60"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-1 text-zinc-500 hover:text-zinc-200"
+                title="Clear search"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                await apiFetch('/api/admin/plugins/reload', { method: 'POST' });
+                toast.success('Reloaded plugins/ directory');
+                onRefresh();
+              }}
+              className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-700"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Reload Plugins
+            </button>
+            <button
+              type="button"
+              onClick={() => setYamlModal(true)}
+              className="omni-press inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white shadow-[0_6px_20px_-6px_rgba(220,38,38,0.7)] hover:bg-red-500"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Custom YAML Provider
+            </button>
+          </div>
+        </div>
+
+        {/* Tier & Status Filter Pills */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'connected', label: 'Connected' },
+                { id: 'free', label: 'Free' },
+                { id: 'cheap', label: 'Cheap' },
+                { id: 'subscription', label: 'Subscription' },
+                { id: 'cloud', label: 'Cloud' },
+                { id: 'custom', label: 'Custom' },
+              ] as const
+            ).map((f) => {
+              const count = filterCounts[f.id];
+              const active = tierFilter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setTierFilter(f.id)}
+                  className={`omni-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-all duration-200 ${
+                    active
+                      ? 'border-red-500/60 bg-red-500/15 text-red-200 shadow-[0_0_16px_-4px_rgba(239,68,68,0.45)]'
+                      : 'border-zinc-800/90 bg-zinc-900/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                  }`}
+                >
+                  <span>{f.label}</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
+                      active ? 'bg-red-500/25 text-red-100' : 'bg-zinc-800/90 text-zinc-500'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <span className="font-mono text-[11px] text-zinc-500">
+            Showing {sorted.length} of {providers.length} providers
+          </span>
         </div>
       </div>
 
-      {/* Connected Accounts */}
+      {/* Connected Accounts Deck */}
       {connections.length > 0 && (
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-          <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Connected Accounts ({connections.length})
-          </h3>
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
-            {connections.map((c) => (
-              <div key={c.id} className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs">
-                <div>
-                  <div className="font-medium text-zinc-100">{c.label}</div>
-                  <div className="font-mono text-[11px] text-zinc-500">
-                    {c.providerId} · pri {c.priority} · {c.status}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={async () => {
-                      const r = await apiFetch<{ ok: boolean; latencyMs: number; message?: string }>(`/api/admin/connections/${c.id}/test`, { method: 'POST' });
-                      if (r.ok) toast.success(`${c.label}: OK (${r.latencyMs}ms)`);
-                      else toast.error(`${c.label}: ${r.message}`);
-                      onRefresh();
-                    }}
-                    className="rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
-                  >
-                    Test
-                  </button>
-                  <button
-                    onClick={async () => {
-                      await apiFetch(`/api/admin/connections/${c.id}`, { method: 'DELETE' });
-                      toast.success('Removed account');
-                      onRefresh();
-                    }}
-                    className="rounded p-1 text-zinc-500 hover:text-red-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+        <div className="rounded-2xl border border-zinc-800/90 bg-zinc-900/50 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setAccountsCollapsed((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300 hover:text-zinc-100"
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 ${
+                    accountsCollapsed ? '-rotate-90' : ''
+                  }`}
+                />
+                Connected Accounts ({connections.length})
+              </button>
+              <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                {connectionHealthSummary.healthy > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    {connectionHealthSummary.healthy} healthy
+                  </span>
+                )}
+                {connectionHealthSummary.degraded > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-orange-400/40 bg-orange-500/15 px-2 py-0.5 text-orange-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-orange-400" />
+                    {connectionHealthSummary.degraded} degraded
+                  </span>
+                )}
               </div>
-            ))}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {connectionHealthSummary.providerCount > 1 && !accountsCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => setGroupAccounts((v) => !v)}
+                  className={`omni-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    groupAccounts
+                      ? 'border-red-500/45 bg-red-500/15 text-red-200'
+                      : 'border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                  }`}
+                >
+                  <Layers className="h-3 w-3" />
+                  {groupAccounts ? 'Grouped' : 'Group'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (accountsCollapsed) setAccountsCollapsed(false);
+                  setTestAllTick((t) => t + 1);
+                }}
+                className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
+              >
+                <Zap className="h-3 w-3 text-emerald-300" />
+                Test All
+              </button>
+            </div>
           </div>
+
+          <AnimatePresence initial={false}>
+            {!accountsCollapsed && (
+              <motion.div
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: 'auto', opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.24, ease: [0.23, 1, 0.32, 1] }}
+                className="overflow-hidden"
+              >
+                {groupAccounts && connectionHealthSummary.providerCount > 1 ? (
+                  <div className="mt-3.5 space-y-3.5">
+                    {groupedConnections.map(([pid, list], gIdx) => (
+                      <div key={pid} className="space-y-2">
+                        <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-400">
+                          <span className="font-semibold text-zinc-200">{providerNameById.get(pid) ?? pid}</span>
+                          <span className="text-zinc-600">·</span>
+                          <span>{list.length} {list.length === 1 ? 'account' : 'accounts'}</span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+                          {list.map((c, idx) => (
+                            <ConnectedAccountCard
+                              key={c.id}
+                              connection={c}
+                              onRefresh={onRefresh}
+                              testTrigger={testAllTick}
+                              testDelayMs={(gIdx * 3 + idx) * 140}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+                    {connections.map((c, idx) => (
+                      <ConnectedAccountCard
+                        key={c.id}
+                        connection={c}
+                        onRefresh={onRefresh}
+                        testTrigger={testAllTick}
+                        testDelayMs={idx * 140}
+                      />
+                    ))}
+                  </div>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       )}
 
-      {/* Provider Store Grid with Unique Per-Provider Multi-Color Hover Glow */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {sorted.map((p, idx) => (
-          <ProviderCard
-            key={p.manifest.id}
-            provider={p}
-            index={idx}
-            onConnect={() => {
-              const defaults: Record<string, string> = {};
-              for (const f of p.manifest.authFields) {
-                if (f.default != null) defaults[f.name] = String(f.default);
-              }
-              setFields(defaults);
-              setLabel(`${p.manifest.name} #${p.accountsCount + 1}`);
-              setAddingProvider(p);
+      {/* Provider Store Grid with Signature Animated Emblems & Unique Per-Provider Glow */}
+      {sorted.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/35 py-12 text-center">
+          <p className="text-sm font-medium text-zinc-300">No providers match your current filter</p>
+          <p className="mt-1 text-xs text-zinc-500">Try clearing the search query or switching back to All providers.</p>
+          <button
+            type="button"
+            onClick={() => {
+              setSearch('');
+              setTierFilter('all');
             }}
-          />
-        ))}
-      </div>
+            className="omni-press mt-4 rounded-lg border border-zinc-700 bg-zinc-800/90 px-3.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600"
+          >
+            Reset Filters
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {sorted.map((p, idx) => (
+            <ProviderCard
+              key={p.manifest.id}
+              provider={p}
+              index={idx}
+              onConnect={() => {
+                const defaults: Record<string, string> = {};
+                for (const f of p.manifest.authFields) {
+                  if (f.default != null) defaults[f.name] = String(f.default);
+                }
+                setFields(defaults);
+                setLabel(`${p.manifest.name} #${p.accountsCount + 1}`);
+                setAddingProvider(p);
+              }}
+            />
+          ))}
+        </div>
+      )}
 
       {/* Add Account Modal (Auto-Generated from Provider Schema) */}
       {addingProvider && (
