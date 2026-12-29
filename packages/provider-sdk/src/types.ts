@@ -195,12 +195,56 @@ export interface OAuthPollCheckResult {
   error?: string;
 }
 
+export interface IREmbeddingRequest {
+  model: string;
+  input: string | string[];
+  dimensions?: number;
+  encoding_format?: 'float' | 'base64';
+  user?: string;
+}
+
+export interface IREmbeddingResponse {
+  object: 'list';
+  data: Array<{ object: 'embedding'; index: number; embedding: number[] | string }>;
+  model: string;
+  usage?: { prompt_tokens: number; total_tokens: number };
+}
+
+export interface IRImageGenerationRequest {
+  model: string;
+  prompt: string;
+  n?: number;
+  size?: string;
+  quality?: string;
+  response_format?: 'url' | 'b64_json';
+  style?: string;
+  user?: string;
+}
+
+export interface IRImageGenerationResponse {
+  created: number;
+  data: Array<{ url?: string; b64_json?: string; revised_prompt?: string }>;
+}
+
+export type MediaCallResult<T> =
+  | { ok: true; data: T; usageTokens: number }
+  | {
+      ok: false;
+      status: number;
+      errorClass: ErrorClass;
+      message: string;
+      retryable: boolean;
+      retryAfterMs?: number;
+    };
+
 export interface ProviderModule {
   manifest: ProviderManifest;
   source?: 'builtin' | 'yaml' | 'plugin';
   staticModels: ProviderModelInfo[];
   fetchModels?(ctx: CallContext): Promise<ProviderModelInfo[]>;
   chat(req: IRRequest, ctx: CallContext): AsyncIterable<IREvent>;
+  embeddings?(req: IREmbeddingRequest, ctx: CallContext): Promise<MediaCallResult<IREmbeddingResponse>>;
+  images?(req: IRImageGenerationRequest, ctx: CallContext): Promise<MediaCallResult<IRImageGenerationResponse>>;
   classifyError?(err: UpstreamErrorInfo): ErrorClass | undefined;
   fetchQuota?(ctx: CallContext): Promise<ProviderQuotaSnapshot[]>;
   healthCheck?(ctx: CallContext): Promise<{ ok: boolean; latencyMs: number; message?: string; modelsCount?: number }>;

@@ -1226,6 +1226,245 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
   app.post('/v1/responses', (c) => handleResponses(c, 'default'));
   app.post('/e/:slug/v1/responses', (c) => handleResponses(c, c.req.param('slug')));
 
+  // --- OpenAI Embeddings & Image Generations (/v1/embeddings, /v1/images/generations & /e/:slug/v1/*) ---
+  const handleMediaRequest = async (
+    c: import('hono').Context,
+    slug: string,
+    kind: 'embeddings' | 'images'
+  ) => {
+    if (runtime.isGlobalFrozen()) {
+      return c.json(
+        { error: { message: 'Traffic is paused by Global Emergency Freeze in Token Limits.', type: 'gateway_frozen' } },
+        503
+      );
+    }
+    const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: { message: auth.error, type: 'auth_error' } }, auth.status);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const reqModel = String(body.model || ep.defaultModel || '');
+    if (!reqModel) {
+      return c.json({ error: { message: 'model is required', type: 'invalid_request_error' } }, 400);
+    }
+    const epCheck = checkEndpointAccess(ep, reqModel);
+    if (!epCheck.ok) {
+      return c.json({ error: { message: epCheck.error, type: epCheck.type } }, 403);
+    }
+
+    const plan = runtime.planner.buildPlan({
+      requestedModel: reqModel,
+      connections: runtime.repos.listConnections(),
+      combos: runtime.repos.listCombos(),
+      aliases: ep.aliases,
+      registry: runtime.registry,
+      budget: runtime.budget,
+      breakers: runtime.breakers,
+      apiKeyId: auth.apiKeyId,
+      endpointId: ep.id,
+    });
+
+    if (plan.candidates.length === 0) {
+      const hasBudgetSkip = plan.skipped.some((s) => s.reason.toLowerCase().includes('hard cap'));
+      return c.json(
+        {
+          error: {
+            message: hasBudgetSkip
+              ? 'All eligible accounts have reached their hard budget cap.'
+              : `No eligible provider accounts for ${kind} model "${reqModel}".`,
+            type: hasBudgetSkip ? 'quota_exhausted' : 'no_route',
+          },
+        },
+        hasBudgetSkip ? 429 : 503
+      );
+    }
+
+    const requestId = `req_${crypto.randomBytes(6).toString('hex')}`;
+    const startTs = Date.now();
+    const attempts: Array<{
+      ord: number;
+      connectionId: string;
+      providerId: string;
+      model: string;
+      status: 'ok' | 'error';
+      errorClass?: string;
+      errorMessage?: string;
+      durationMs: number;
+    }> = [];
+
+    let lastStatus = 502;
+    let lastErrorClass = 'unknown';
+    let lastErrorMsg = `No provider supports ${kind} for "${reqModel}"`;
+
+    for (const cand of plan.candidates) {
+      const mod = runtime.registry.get(cand.providerId);
+      const handler = kind === 'embeddings' ? mod?.embeddings : mod?.images;
+      if (!mod || !handler) continue;
+
+      const scopeKeys = [
+        `account:${cand.connection.id}`,
+        `account_model:${cand.connection.id}::${cand.model}`,
+        `provider:${cand.providerId}`,
+        `model:${cand.providerId}/${cand.model}`,
+        'global:*',
+      ];
+      if (auth.apiKeyId) scopeKeys.push(`apikey:${auth.apiKeyId}`);
+      scopeKeys.push(`endpoint:${ep.id}`);
+
+      const reservation = runtime.budget.reserve({
+        scopeKeys,
+        estInputTokens: kind === 'embeddings' ? 256 : 0,
+        requestedMaxOutputTokens: 0,
+      });
+      if (!reservation.granted) {
+        lastStatus = 429;
+        lastErrorClass = 'quota_exhausted';
+        lastErrorMsg = reservation.blockedBy?.reason ?? 'Hard limit reached';
+        attempts.push({
+          ord: attempts.length + 1,
+          connectionId: cand.connection.id,
+          providerId: cand.providerId,
+          model: cand.model,
+          status: 'error',
+          errorClass: 'quota_exhausted',
+          errorMessage: lastErrorMsg,
+          durationMs: 0,
+        });
+        continue;
+      }
+
+      const t0 = Date.now();
+      const ctx = {
+        connectionId: cand.connection.id,
+        providerId: cand.providerId,
+        credential: cand.connection.credential,
+        settings: cand.connection.settings,
+        fetch: runtime.fetchImpl,
+      };
+      const result =
+        kind === 'embeddings'
+          ? await mod.embeddings!(
+              {
+                model: cand.model,
+                input: (body.input as string | string[]) ?? '',
+                dimensions: typeof body.dimensions === 'number' ? body.dimensions : undefined,
+                encoding_format: body.encoding_format === 'base64' ? 'base64' : body.encoding_format === 'float' ? 'float' : undefined,
+                user: typeof body.user === 'string' ? body.user : undefined,
+              },
+              ctx
+            )
+          : await mod.images!(
+              {
+                model: cand.model,
+                prompt: String(body.prompt ?? ''),
+                n: typeof body.n === 'number' ? body.n : undefined,
+                size: typeof body.size === 'string' ? body.size : undefined,
+                quality: typeof body.quality === 'string' ? body.quality : undefined,
+                response_format: body.response_format === 'b64_json' ? 'b64_json' : body.response_format === 'url' ? 'url' : undefined,
+                style: typeof body.style === 'string' ? body.style : undefined,
+                user: typeof body.user === 'string' ? body.user : undefined,
+              },
+              ctx
+            );
+
+      const durationMs = Date.now() - t0;
+      if (result.ok) {
+        runtime.budget.commit(reservation.reservationId!, {
+          inputTokens: result.usageTokens,
+          outputTokens: 0,
+        });
+        runtime.breakers.recordSuccess(cand.connection.id, cand.model);
+        attempts.push({
+          ord: attempts.length + 1,
+          connectionId: cand.connection.id,
+          providerId: cand.providerId,
+          model: cand.model,
+          status: 'ok',
+          durationMs,
+        });
+        runtime.repos.recordRequest({
+          id: requestId,
+          ts: Date.now(),
+          endpointId: ep.id,
+          apiKeyId: auth.apiKeyId ?? null,
+          requestedModel: reqModel,
+          servedProvider: cand.providerId,
+          servedConnectionId: cand.connection.id,
+          servedModel: cand.model,
+          inputTokens: result.usageTokens,
+          outputTokens: 0,
+          savedTokens: 0,
+          costUsd: 0,
+          estimatedListUsd: 0,
+          ttftMs: durationMs,
+          totalMs: Date.now() - startTs,
+          status: attempts.length > 1 ? 'failover_ok' : 'ok',
+          errorClass: null,
+          attempts,
+          metadata: { mediaKind: kind },
+        });
+        return c.json(result.data, 200);
+      }
+
+      runtime.budget.release(reservation.reservationId!);
+      runtime.breakers.recordFailure(
+        cand.connection.id,
+        cand.model,
+        result.errorClass,
+        result.message,
+        result.retryAfterMs
+      );
+      if (result.errorClass === 'rate_limit' || result.errorClass === 'quota_exhausted') {
+        runtime.budget.recordInferredExhaustion(`account:${cand.connection.id}`);
+      }
+      attempts.push({
+        ord: attempts.length + 1,
+        connectionId: cand.connection.id,
+        providerId: cand.providerId,
+        model: cand.model,
+        status: 'error',
+        errorClass: result.errorClass,
+        errorMessage: result.message,
+        durationMs,
+      });
+      lastStatus = result.status;
+      lastErrorClass = result.errorClass;
+      lastErrorMsg = result.message;
+      if (!result.retryable) break;
+    }
+
+    runtime.repos.recordRequest({
+      id: requestId,
+      ts: Date.now(),
+      endpointId: ep.id,
+      apiKeyId: auth.apiKeyId ?? null,
+      requestedModel: reqModel,
+      servedProvider: null,
+      servedConnectionId: null,
+      servedModel: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      savedTokens: 0,
+      costUsd: 0,
+      estimatedListUsd: 0,
+      ttftMs: null,
+      totalMs: Date.now() - startTs,
+      status: 'error',
+      errorClass: lastErrorClass,
+      attempts,
+      metadata: { mediaKind: kind },
+    });
+    return c.json({ error: { message: lastErrorMsg, type: lastErrorClass } }, lastStatus as 502);
+  };
+
+  app.post('/v1/embeddings', (c) => handleMediaRequest(c, 'default', 'embeddings'));
+  app.post('/e/:slug/v1/embeddings', (c) => handleMediaRequest(c, c.req.param('slug'), 'embeddings'));
+  app.post('/v1/images/generations', (c) => handleMediaRequest(c, 'default', 'images'));
+  app.post('/e/:slug/v1/images/generations', (c) => handleMediaRequest(c, c.req.param('slug'), 'images'));
+
   // --- Google Gemini v1beta Surface (/v1beta/models/:modelAction & /e/:slug/v1beta/models/:modelAction) ---
   const handleGemini = async (c: import('hono').Context, slug: string) => {
     if (runtime.isGlobalFrozen()) {

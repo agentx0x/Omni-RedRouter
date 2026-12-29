@@ -1,10 +1,24 @@
-import type { CallContext, IREvent, IRMessage, IRRequest, ProviderModelInfo, UpstreamErrorInfo } from '../types.ts';
+import type {
+  CallContext,
+  IREmbeddingRequest,
+  IREmbeddingResponse,
+  IREvent,
+  IRImageGenerationRequest,
+  IRImageGenerationResponse,
+  IRMessage,
+  IRRequest,
+  MediaCallResult,
+  ProviderModelInfo,
+  UpstreamErrorInfo,
+} from '../types.ts';
 import { defaultClassifyError, isRetryableErrorClass, parseRetryAfterMs } from '../define-provider.ts';
 
 export interface OpenAICompatibleOptions {
   baseUrl: string | ((ctx: CallContext) => string);
   chatPath?: string; // defaults to '/chat/completions'
   modelsPath?: string; // defaults to '/models'
+  embeddingsPath?: string; // defaults to '/embeddings'
+  imagesPath?: string; // defaults to '/images/generations'
   authHeader?: string; // defaults to 'Authorization'
   authPrefix?: string; // defaults to 'Bearer '
   headers?: (ctx: CallContext, req: IRRequest) => Record<string, string>;
@@ -368,6 +382,105 @@ export function openAICompatible(opts: OpenAICompatibleOptions) {
         yield { type: 'start', id: req.metadata.requestId, model: req.model };
       }
       yield { type: 'finish', reason: finishReason };
+    },
+
+    async embeddings(
+      req: IREmbeddingRequest,
+      ctx: CallContext
+    ): Promise<MediaCallResult<IREmbeddingResponse>> {
+      const base = resolveBase(ctx);
+      if (!base) {
+        return { ok: false, status: 400, errorClass: 'bad_request', message: 'Missing baseUrl', retryable: false };
+      }
+      const url = `${base}${opts.embeddingsPath ?? '/embeddings'}`;
+      try {
+        const res = await ctx.fetch(url, {
+          method: 'POST',
+          headers: buildHeaders(ctx),
+          body: JSON.stringify(req),
+          signal: ctx.signal,
+        });
+        ctx.onRateLimitHeaders?.(res.headers);
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => '');
+          let bodyJson: Record<string, unknown> | undefined;
+          try {
+            bodyJson = JSON.parse(bodyText) as Record<string, unknown>;
+          } catch {
+            // plain text
+          }
+          const errInfo: UpstreamErrorInfo = { status: res.status, bodyText, bodyJson };
+          const errorClass = opts.classifyError?.(errInfo) ?? defaultClassifyError(errInfo);
+          return {
+            ok: false,
+            status: res.status,
+            errorClass,
+            message: bodyText.slice(0, 400) || `Upstream HTTP ${res.status}`,
+            retryable: isRetryableErrorClass(errorClass),
+            retryAfterMs: parseRetryAfterMs(res.headers),
+          };
+        }
+        const data = (await res.json()) as IREmbeddingResponse;
+        const usageTokens = Number(data.usage?.total_tokens ?? data.usage?.prompt_tokens ?? 0);
+        return { ok: true, data, usageTokens };
+      } catch (e) {
+        return {
+          ok: false,
+          status: 502,
+          errorClass: 'network',
+          message: e instanceof Error ? e.message : String(e),
+          retryable: true,
+        };
+      }
+    },
+
+    async images(
+      req: IRImageGenerationRequest,
+      ctx: CallContext
+    ): Promise<MediaCallResult<IRImageGenerationResponse>> {
+      const base = resolveBase(ctx);
+      if (!base) {
+        return { ok: false, status: 400, errorClass: 'bad_request', message: 'Missing baseUrl', retryable: false };
+      }
+      const url = `${base}${opts.imagesPath ?? '/images/generations'}`;
+      try {
+        const res = await ctx.fetch(url, {
+          method: 'POST',
+          headers: buildHeaders(ctx),
+          body: JSON.stringify(req),
+          signal: ctx.signal,
+        });
+        ctx.onRateLimitHeaders?.(res.headers);
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => '');
+          let bodyJson: Record<string, unknown> | undefined;
+          try {
+            bodyJson = JSON.parse(bodyText) as Record<string, unknown>;
+          } catch {
+            // plain text
+          }
+          const errInfo: UpstreamErrorInfo = { status: res.status, bodyText, bodyJson };
+          const errorClass = opts.classifyError?.(errInfo) ?? defaultClassifyError(errInfo);
+          return {
+            ok: false,
+            status: res.status,
+            errorClass,
+            message: bodyText.slice(0, 400) || `Upstream HTTP ${res.status}`,
+            retryable: isRetryableErrorClass(errorClass),
+            retryAfterMs: parseRetryAfterMs(res.headers),
+          };
+        }
+        const data = (await res.json()) as IRImageGenerationResponse;
+        return { ok: true, data, usageTokens: 0 };
+      } catch (e) {
+        return {
+          ok: false,
+          status: 502,
+          errorClass: 'network',
+          message: e instanceof Error ? e.message : String(e),
+          retryable: true,
+        };
+      }
     },
   };
 }

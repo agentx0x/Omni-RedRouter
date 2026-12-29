@@ -294,4 +294,89 @@ describe('@omni/gateway E2E', () => {
       }
     }
   });
+
+  it('routes /v1/embeddings and /v1/images/generations with API key auth and multi-account failover', async () => {
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/embeddings')) {
+        if (auth.includes('key_primary')) {
+          return new Response(JSON.stringify({ error: { message: 'rate limited' } }), { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            object: 'list',
+            model: 'text-embedding-3-small',
+            data: [{ object: 'embedding', index: 0, embedding: [0.1, 0.2, 0.3] }],
+            usage: { prompt_tokens: 12, total_tokens: 12 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/images/generations')) {
+        return new Response(
+          JSON.stringify({
+            created: 1700000000,
+            data: [{ url: 'https://cdn.example.com/gen_1.png' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const runtime = new OmniRuntime({ dataDir: ':memory:', watchPlugins: false, fetchImpl: mockFetch });
+    const app = createGatewayApp(runtime, { requireApiKey: true });
+    const cookie = await authCookie(app);
+
+    await app.request('/api/admin/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'openai', label: 'OAI #1', priority: 1, credential: { apiKey: 'key_primary' } }),
+    });
+    await app.request('/api/admin/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'openai', label: 'OAI #2', priority: 2, credential: { apiKey: 'key_backup' } }),
+    });
+    const keyRes = await app.request('/api/admin/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ label: 'Media App' }),
+    });
+    const { rawKey } = (await keyRes.json()) as { rawKey: string };
+
+    // Unauthenticated rejected
+    expect(
+      (
+        await app.request('/v1/embeddings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'openai/text-embedding-3-small', input: 'hello' }),
+        })
+      ).status
+    ).toBe(401);
+
+    // Embeddings fails over from 429 primary to backup
+    const embRes = await app.request('/v1/embeddings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${rawKey}` },
+      body: JSON.stringify({ model: 'openai/text-embedding-3-small', input: 'hello world' }),
+    });
+    expect(embRes.status).toBe(200);
+    const embJson = (await embRes.json()) as { data: Array<{ embedding: number[] }> };
+    expect(embJson.data[0]?.embedding).toEqual([0.1, 0.2, 0.3]);
+
+    // Image generation succeeds
+    const imgRes = await app.request('/v1/images/generations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${rawKey}` },
+      body: JSON.stringify({ model: 'openai/dall-e-3', prompt: 'red router neon' }),
+    });
+    expect(imgRes.status).toBe(200);
+    const imgJson = (await imgRes.json()) as { data: Array<{ url: string }> };
+    expect(imgJson.data[0]?.url).toBe('https://cdn.example.com/gen_1.png');
+
+    runtime.close();
+  });
 });
