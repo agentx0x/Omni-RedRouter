@@ -16,6 +16,10 @@ describe('@omni/providers-builtin', () => {
     expect(reg.get('inferway')?.manifest.id).toBe('inferway');
     expect(reg.get('iw')?.manifest.id).toBe('inferway');
     expect(reg.get('openrouter')?.manifest.id).toBe('openrouter');
+    expect(reg.get('amd-tokenlab')?.manifest.id).toBe('amd-tokenlab');
+    expect(reg.get('tokenlab')?.manifest.id).toBe('amd-tokenlab');
+    expect(reg.get('amd')?.manifest.id).toBe('amd-tokenlab');
+    expect(reg.get('amd-tokenlab')?.manifest.website).toBe('https://notebooks.amd.com/tokenlab');
     expect(reg.get('selfhosted-openai')?.manifest.id).toBe('selfhosted-openai');
   });
 });
