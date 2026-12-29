@@ -21,6 +21,7 @@ export interface RouteConnection {
   status: string;
   credential: Record<string, unknown>;
   settings: Record<string, unknown>;
+  disabledModels?: string[];
 }
 
 export interface RouteComboStep {
@@ -82,6 +83,7 @@ export class RoutePlanner {
     sessionId?: string;
     apiKeyId?: string;
     endpointId?: string;
+    disabledAccountModels?: Set<string>;
     now?: number;
   }): PlanResult {
     const now = params.now ?? Date.now();
@@ -114,6 +116,18 @@ export class RoutePlanner {
 
         if (!conn.enabled || conn.status === 'disabled') {
           skipped.push({ connectionId: conn.id, providerId, model, reason: 'Disabled' });
+          continue;
+        }
+        const modelDisabledOnAccount =
+          (conn.disabledModels && conn.disabledModels.includes(model)) ||
+          Boolean(params.disabledAccountModels?.has(`${conn.id}::${model}`));
+        if (modelDisabledOnAccount) {
+          skipped.push({
+            connectionId: conn.id,
+            providerId,
+            model,
+            reason: 'Model disabled on account',
+          });
           continue;
         }
         if (!params.breakers.canExecute(conn.id, model, now)) {

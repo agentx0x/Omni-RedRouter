@@ -1,4 +1,4 @@
-import type { CallContext, IREvent, IRRequest, UpstreamErrorInfo } from '../types.ts';
+import type { CallContext, IREvent, IRRequest, ProviderModelInfo, UpstreamErrorInfo } from '../types.ts';
 import { defaultClassifyError, isRetryableErrorClass, parseRetryAfterMs } from '../define-provider.ts';
 
 export interface AnthropicCompatibleOptions {
@@ -71,6 +71,22 @@ export function anthropicCompatible(opts: AnthropicCompatibleOptions) {
   };
 
   return {
+    async fetchModels(ctx: CallContext): Promise<ProviderModelInfo[]> {
+      const base = resolveBase(ctx);
+      if (!base) throw new Error('Provider baseUrl is required');
+      const res = await ctx.fetch(`${base}/models`, {
+        method: 'GET',
+        headers: buildHeaders(ctx),
+        signal: ctx.signal,
+      });
+      if (!res.ok) return [];
+      const json = (await res.json()) as { data?: Array<{ id: string; display_name?: string }> };
+      return (json.data ?? []).map((m) => ({
+        id: m.id,
+        name: m.display_name || m.id,
+      }));
+    },
+
     async *chat(req: IRRequest, ctx: CallContext): AsyncIterable<IREvent> {
       const url = `${resolveBase(ctx)}${opts.messagesPath ?? '/messages'}`;
       let res: Response;

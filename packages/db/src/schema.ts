@@ -171,6 +171,34 @@ CREATE TABLE IF NOT EXISTS security_audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_security_audit_ts ON security_audit_logs(ts DESC);
+
+CREATE TABLE IF NOT EXISTS provider_models (
+  provider_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  context_window INTEGER,
+  source TEXT NOT NULL DEFAULT 'fetched',
+  discovered_at INTEGER NOT NULL,
+  PRIMARY KEY (provider_id, model_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_models_provider ON provider_models(provider_id);
+
+CREATE TABLE IF NOT EXISTS connection_model_health (
+  connection_id TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'untested',
+  disabled INTEGER NOT NULL DEFAULT 0,
+  latency_ms INTEGER,
+  error_class TEXT,
+  last_error TEXT,
+  checked_at INTEGER NOT NULL,
+  PRIMARY KEY (connection_id, model_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_conn_model_health_provider ON connection_model_health(provider_id, model_id);
+CREATE INDEX IF NOT EXISTS idx_conn_model_health_disabled ON connection_model_health(disabled);
 `;
 
 export const MIGRATION_STATEMENTS: string[] = [

@@ -186,9 +186,57 @@ export interface ProviderItem {
   };
   source: string;
   staticModels: Array<{ id: string; name?: string; free?: boolean }>;
+  discoveredModelsCount?: number;
+  modelIssuesCount?: number;
   accountsCount: number;
   hasOAuth: boolean;
   hasQuotaSync: boolean;
+  canFetchModels?: boolean;
+}
+
+export interface ProviderModelAccountStatus {
+  connectionId: string;
+  label: string;
+  priority: number;
+  enabled: boolean;
+  status: 'alive' | 'dead' | 'degraded' | 'untested';
+  disabled: boolean;
+  latencyMs: number | null;
+  errorClass: string | null;
+  lastError: string | null;
+  checkedAt: number | null;
+}
+
+export interface ProviderModelMatrixRow {
+  id: string;
+  name: string;
+  source: 'static' | 'fetched';
+  contextWindow: number | null;
+  free: boolean;
+  aggregate: 'alive' | 'partial' | 'dead' | 'untested';
+  aliveCount: number;
+  issueCount: number;
+  deadCount: number;
+  degradedCount: number;
+  untestedCount: number;
+  activeAccountCount: number;
+  fastestLatencyMs: number | null;
+  accounts: ProviderModelAccountStatus[];
+}
+
+export interface ProviderModelsMatrixResponse {
+  providerId: string;
+  providerName: string;
+  canFetchModels: boolean;
+  canProbeChat: boolean;
+  accounts: Array<{
+    id: string;
+    label: string;
+    priority: number;
+    enabled: boolean;
+    status: string;
+  }>;
+  models: ProviderModelMatrixRow[];
 }
 
 export interface ChangelogEntry {

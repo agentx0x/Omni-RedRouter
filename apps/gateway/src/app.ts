@@ -1131,9 +1131,26 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         models.push({ id: `combo/${combo.name}`, object: 'model', owned_by: 'omni-combo' });
       }
     }
+    const seenModels = new Set<string>();
+    const discoveredByProvider = new Map<string, string[]>();
+    for (const pm of runtime.repos.listProviderModels()) {
+      const arr = discoveredByProvider.get(pm.providerId) ?? [];
+      arr.push(pm.modelId);
+      discoveredByProvider.set(pm.providerId, arr);
+    }
     for (const entry of runtime.registry.list()) {
+      const pid = entry.module.manifest.id;
       for (const m of entry.module.staticModels) {
-        models.push({ id: `${entry.module.manifest.id}/${m.id}`, object: 'model', owned_by: entry.module.manifest.id });
+        const fullId = `${pid}/${m.id}`;
+        if (seenModels.has(fullId)) continue;
+        seenModels.add(fullId);
+        models.push({ id: fullId, object: 'model', owned_by: pid });
+      }
+      for (const mid of discoveredByProvider.get(pid) ?? []) {
+        const fullId = `${pid}/${mid}`;
+        if (seenModels.has(fullId)) continue;
+        seenModels.add(fullId);
+        models.push({ id: fullId, object: 'model', owned_by: pid });
       }
     }
     const filtered = ep.allowedModels.length > 0 ? models.filter((m) => ep.allowedModels.includes(m.id)) : models;
@@ -2765,18 +2782,464 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
   });
 
   // --- Providers & Plugins ---
+  const sanitizeProbeError = (raw: string): string => {
+    const collapsed = raw.replace(/\s+/g, ' ').trim();
+    const redacted = collapsed
+      .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+      .replace(/(sk-|gsk_|AIza|xai-)[A-Za-z0-9._-]{8,}/g, '$1[REDACTED]');
+    return redacted.length > 220 ? `${redacted.slice(0, 217)}...` : redacted;
+  };
+
+  const buildProviderModelsMatrix = (providerId: string) => {
+    const mod = runtime.registry.get(providerId);
+    if (!mod) return null;
+    const pid = mod.manifest.id;
+    const conns = runtime.repos.listConnections(pid);
+    const activeConns = conns.filter((x) => x.enabled);
+    const discovered = runtime.repos.listProviderModels(pid);
+    const healthRows = runtime.repos.listConnectionModelHealth(pid);
+    const healthByKey = new Map(healthRows.map((h) => [`${h.connectionId}::${h.modelId}`, h]));
+
+    const modelMap = new Map<
+      string,
+      { id: string; name: string; source: 'static' | 'fetched'; contextWindow: number | null; free: boolean }
+    >();
+    for (const m of mod.staticModels) {
+      modelMap.set(m.id, {
+        id: m.id,
+        name: m.name || m.id,
+        source: 'static',
+        contextWindow: m.contextWindow ?? null,
+        free: Boolean(m.free),
+      });
+    }
+    for (const pm of discovered) {
+      const prev = modelMap.get(pm.modelId);
+      if (prev) {
+        modelMap.set(pm.modelId, {
+          ...prev,
+          contextWindow: pm.contextWindow ?? prev.contextWindow,
+          source: 'fetched',
+        });
+      } else {
+        modelMap.set(pm.modelId, {
+          id: pm.modelId,
+          name: pm.displayName || pm.modelId,
+          source: 'fetched',
+          contextWindow: pm.contextWindow,
+          free: mod.manifest.tier === 'free',
+        });
+      }
+    }
+    for (const h of healthRows) {
+      if (!modelMap.has(h.modelId)) {
+        modelMap.set(h.modelId, {
+          id: h.modelId,
+          name: h.modelId,
+          source: 'fetched',
+          contextWindow: null,
+          free: mod.manifest.tier === 'free',
+        });
+      }
+    }
+
+    const models = Array.from(modelMap.values()).map((m) => {
+      let aliveCount = 0;
+      let deadCount = 0;
+      let degradedCount = 0;
+      let untestedCount = 0;
+      let fastestLatencyMs: number | null = null;
+
+      const accounts = conns.map((conn) => {
+        const h = healthByKey.get(`${conn.id}::${m.id}`);
+        const status = h?.status ?? 'untested';
+        const disabled = Boolean(h?.disabled);
+        const latencyMs = h?.latencyMs ?? null;
+        if (conn.enabled) {
+          if (disabled || status === 'dead') {
+            deadCount += 1;
+          } else if (status === 'alive') {
+            aliveCount += 1;
+            if (latencyMs != null && (fastestLatencyMs == null || latencyMs < fastestLatencyMs)) {
+              fastestLatencyMs = latencyMs;
+            }
+          } else if (status === 'degraded') {
+            degradedCount += 1;
+          } else {
+            untestedCount += 1;
+          }
+        }
+        return {
+          connectionId: conn.id,
+          label: conn.label,
+          priority: conn.priority,
+          enabled: conn.enabled,
+          status,
+          disabled,
+          latencyMs,
+          errorClass: h?.errorClass ?? null,
+          lastError: h?.lastError ?? null,
+          checkedAt: h?.checkedAt ?? null,
+        };
+      });
+
+      const activeTotal = activeConns.length;
+      let aggregate: 'alive' | 'partial' | 'dead' | 'untested' = 'untested';
+      if (activeTotal > 0) {
+        if (aliveCount === activeTotal) {
+          aggregate = 'alive';
+        } else if (deadCount === activeTotal) {
+          aggregate = 'dead';
+        } else if (degradedCount > 0 || (aliveCount > 0 && deadCount > 0) || (deadCount > 0 && untestedCount > 0)) {
+          aggregate = 'partial';
+        } else if (aliveCount > 0) {
+          aggregate = 'alive';
+        } else {
+          aggregate = 'untested';
+        }
+      }
+
+      return {
+        ...m,
+        aggregate,
+        aliveCount,
+        issueCount: deadCount + degradedCount,
+        deadCount,
+        degradedCount,
+        untestedCount,
+        activeAccountCount: activeTotal,
+        fastestLatencyMs,
+        accounts,
+      };
+    });
+
+    return {
+      providerId: pid,
+      providerName: mod.manifest.name,
+      canFetchModels: Boolean(mod.fetchModels),
+      canProbeChat: Boolean(mod.chat),
+      accounts: conns.map((x) => ({
+        id: x.id,
+        label: x.label,
+        priority: x.priority,
+        enabled: x.enabled,
+        status: x.status,
+      })),
+      models,
+    };
+  };
+
   app.get('/api/admin/providers', (c) => {
     const conns = runtime.repos.listConnections();
-    const list = runtime.registry.list().map((entry) => ({
-      manifest: entry.module.manifest,
-      source: entry.module.source ?? 'builtin',
-      staticModels: entry.module.staticModels,
-      loadedAt: entry.loadedAt,
-      accountsCount: conns.filter((x) => x.providerId === entry.module.manifest.id).length,
-      hasOAuth: Boolean(entry.module.oauth?.startPoll),
-      hasQuotaSync: Boolean(entry.module.fetchQuota),
-    }));
+    const discoveredRows = runtime.repos.listProviderModels();
+    const healthRows = runtime.repos.listConnectionModelHealth();
+    const discoveredByProvider = new Map<string, Set<string>>();
+    for (const pm of discoveredRows) {
+      const set = discoveredByProvider.get(pm.providerId) ?? new Set<string>();
+      set.add(pm.modelId);
+      discoveredByProvider.set(pm.providerId, set);
+    }
+    const activeConnIds = new Set(conns.filter((x) => x.enabled).map((x) => x.id));
+    const issueModelsByProvider = new Map<string, Set<string>>();
+    for (const h of healthRows) {
+      if (!activeConnIds.has(h.connectionId)) continue;
+      if (h.disabled || h.status === 'dead' || h.status === 'degraded') {
+        const set = issueModelsByProvider.get(h.providerId) ?? new Set<string>();
+        set.add(h.modelId);
+        issueModelsByProvider.set(h.providerId, set);
+      }
+    }
+    const list = runtime.registry.list().map((entry) => {
+      const pid = entry.module.manifest.id;
+      const mergedIds = new Set<string>(entry.module.staticModels.map((m) => m.id));
+      for (const mid of discoveredByProvider.get(pid) ?? []) mergedIds.add(mid);
+      return {
+        manifest: entry.module.manifest,
+        source: entry.module.source ?? 'builtin',
+        staticModels: entry.module.staticModels,
+        discoveredModelsCount: mergedIds.size,
+        modelIssuesCount: issueModelsByProvider.get(pid)?.size ?? 0,
+        loadedAt: entry.loadedAt,
+        accountsCount: conns.filter((x) => x.providerId === pid).length,
+        hasOAuth: Boolean(entry.module.oauth?.startPoll),
+        hasQuotaSync: Boolean(entry.module.fetchQuota),
+        canFetchModels: Boolean(entry.module.fetchModels),
+      };
+    });
     return c.json({ providers: list, errors: runtime.registry.getErrors() });
+  });
+
+  app.get('/api/admin/providers/:id/models', (c) => {
+    const matrix = buildProviderModelsMatrix(c.req.param('id'));
+    if (!matrix) return c.json({ error: 'Provider not found' }, 404);
+    return c.json(matrix);
+  });
+
+  app.post('/api/admin/providers/:id/models/fetch', async (c) => {
+    const mod = runtime.registry.get(c.req.param('id'));
+    if (!mod) return c.json({ error: 'Provider not found' }, 404);
+    if (!mod.fetchModels) {
+      return c.json({ error: `${mod.manifest.name} does not support remote model discovery` }, 400);
+    }
+    const pid = mod.manifest.id;
+    const conns = runtime.repos.listConnections(pid).filter((x) => x.enabled);
+    const allowsNoAuth = mod.manifest.authModes.includes('none');
+    if (conns.length === 0 && !allowsNoAuth) {
+      return c.json({ error: `Connect at least one ${mod.manifest.name} account before fetching models` }, 400);
+    }
+
+    const fetchedMap = new Map<string, { id: string; name?: string; contextWindow?: number }>();
+    const accountErrors: Array<{ connectionId: string; label: string; error: string }> = [];
+
+    const targets =
+      conns.length > 0
+        ? conns
+        : [
+            {
+              id: 'anon',
+              providerId: pid,
+              label: mod.manifest.name,
+              credential: {},
+              settings: {},
+            },
+          ];
+
+    await Promise.all(
+      targets.map(async (conn) => {
+        try {
+          const list = await mod.fetchModels!({
+            connectionId: conn.id,
+            providerId: pid,
+            credential: conn.credential,
+            settings: conn.settings,
+            fetch: conns.length > 0 ? runtime.getFetchForConnection(conn as typeof conns[number]) : fetch,
+            signal: AbortSignal.timeout(15_000),
+          });
+          for (const item of list) {
+            if (!item.id?.trim()) continue;
+            if (!fetchedMap.has(item.id)) {
+              fetchedMap.set(item.id, { id: item.id, name: item.name, contextWindow: item.contextWindow });
+            }
+          }
+        } catch (err) {
+          accountErrors.push({
+            connectionId: conn.id,
+            label: conn.label,
+            error: sanitizeProbeError(err instanceof Error ? err.message : String(err)),
+          });
+        }
+      })
+    );
+
+    const fetchedList = Array.from(fetchedMap.values());
+    if (fetchedList.length > 0) {
+      runtime.repos.upsertProviderModels(pid, fetchedList, 'fetched');
+    }
+
+    const matrix = buildProviderModelsMatrix(pid)!;
+    return c.json({
+      ok: fetchedList.length > 0 || accountErrors.length === 0,
+      fetchedCount: fetchedList.length,
+      totalCount: matrix.models.length,
+      accountErrors,
+      matrix,
+    });
+  });
+
+  const CheckModelsSchema = z.object({
+    modelId: z.string().min(1).optional(),
+    connectionId: z.string().min(1).optional(),
+    timeoutMs: z.number().int().min(3_000).max(45_000).optional(),
+  });
+
+  app.post('/api/admin/providers/:id/models/check', async (c) => {
+    const mod = runtime.registry.get(c.req.param('id'));
+    if (!mod) return c.json({ error: 'Provider not found' }, 404);
+    const rawBody = await c.req.json().catch(() => ({}));
+    const parsed = CheckModelsSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid model check payload', issues: parsed.error.issues }, 400);
+    }
+
+    const pid = mod.manifest.id;
+    const allConns = runtime.repos.listConnections(pid);
+    const targetConns = parsed.data.connectionId
+      ? allConns.filter((x) => x.id === parsed.data.connectionId)
+      : allConns.filter((x) => x.enabled);
+
+    if (targetConns.length === 0) {
+      return c.json({ error: 'No active accounts connected for this provider' }, 400);
+    }
+
+    const initialMatrix = buildProviderModelsMatrix(pid)!;
+    const modelIds = parsed.data.modelId
+      ? [parsed.data.modelId]
+      : initialMatrix.models.map((m) => m.id);
+
+    if (modelIds.length === 0) {
+      return c.json({ error: 'No models available to check. Fetch models first.' }, 400);
+    }
+
+    const timeoutMs = parsed.data.timeoutMs ?? 20_000;
+    const isHardModelFailure = (errorClass?: string, status?: number, message?: string): boolean => {
+      if (status === 404 || status === 403 || status === 401 || status === 410) return true;
+      if (errorClass === 'auth_invalid' || errorClass === 'account_restricted') return true;
+      if (errorClass === 'bad_request') {
+        const lower = (message ?? '').toLowerCase();
+        if (
+          lower.includes('model') ||
+          lower.includes('not found') ||
+          lower.includes('does not exist') ||
+          lower.includes('unsupported') ||
+          lower.includes('not available') ||
+          lower.includes('permission') ||
+          lower.includes('access')
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const probeOne = async (conn: (typeof targetConns)[number], modelId: string) => {
+      const t0 = Date.now();
+      try {
+        const stream = mod.chat(
+          {
+            model: modelId,
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+            maxOutputTokens: 16,
+            stream: false,
+            metadata: { requestId: `probe_${crypto.randomBytes(4).toString('hex')}` },
+          },
+          {
+            connectionId: conn.id,
+            providerId: pid,
+            credential: conn.credential,
+            settings: conn.settings,
+            fetch: runtime.getFetchForConnection(conn),
+            signal: AbortSignal.timeout(timeoutMs),
+          }
+        );
+
+        let sawSuccess = false;
+        let errEvent: Extract<IREvent, { type: 'error' }> | null = null;
+        for await (const ev of stream) {
+          if (ev.type === 'error') {
+            errEvent = ev;
+            break;
+          }
+          if (
+            ev.type === 'start' ||
+            ev.type === 'text.delta' ||
+            ev.type === 'reasoning.delta' ||
+            ev.type === 'tool.start' ||
+            ev.type === 'finish'
+          ) {
+            sawSuccess = true;
+          }
+        }
+
+        const latencyMs = Date.now() - t0;
+        if (errEvent) {
+          const cleanErr = sanitizeProbeError(errEvent.message || `HTTP ${errEvent.status ?? 500}`);
+          const hard = isHardModelFailure(errEvent.errorClass, errEvent.status, errEvent.message);
+          return runtime.repos.upsertConnectionModelHealth({
+            connectionId: conn.id,
+            providerId: pid,
+            modelId,
+            status: hard ? 'dead' : 'degraded',
+            disabled: hard,
+            latencyMs,
+            errorClass: errEvent.errorClass,
+            lastError: cleanErr,
+          });
+        }
+
+        if (sawSuccess) {
+          return runtime.repos.upsertConnectionModelHealth({
+            connectionId: conn.id,
+            providerId: pid,
+            modelId,
+            status: 'alive',
+            disabled: false,
+            latencyMs,
+            errorClass: null,
+            lastError: null,
+          });
+        }
+
+        return runtime.repos.upsertConnectionModelHealth({
+          connectionId: conn.id,
+          providerId: pid,
+          modelId,
+          status: 'degraded',
+          disabled: false,
+          latencyMs,
+          errorClass: 'unknown',
+          lastError: 'Empty response from upstream',
+        });
+      } catch (err) {
+        const latencyMs = Date.now() - t0;
+        const msg = sanitizeProbeError(err instanceof Error ? err.message : String(err));
+        const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+        return runtime.repos.upsertConnectionModelHealth({
+          connectionId: conn.id,
+          providerId: pid,
+          modelId,
+          status: 'degraded',
+          disabled: false,
+          latencyMs,
+          errorClass: isTimeout ? 'timeout' : 'network',
+          lastError: msg,
+        });
+      }
+    };
+
+    // Bounded concurrency worker pool so Check All never floods rate limits
+    const tasks: Array<() => Promise<unknown>> = [];
+    for (const modelId of modelIds) {
+      for (const conn of targetConns) {
+        tasks.push(() => probeOne(conn, modelId));
+      }
+    }
+    const results: unknown[] = [];
+    const concurrency = 4;
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
+        while (cursor < tasks.length) {
+          const idx = cursor++;
+          const fn = tasks[idx];
+          if (fn) results.push(await fn());
+        }
+      })
+    );
+
+    const matrix = buildProviderModelsMatrix(pid)!;
+    return c.json({ ok: true, checked: results.length, matrix });
+  });
+
+  const ToggleConnectionModelSchema = z.object({
+    modelId: z.string().min(1),
+    disabled: z.boolean(),
+  });
+
+  app.patch('/api/admin/connections/:id/models', async (c) => {
+    const conn = runtime.repos.getConnection(c.req.param('id'));
+    if (!conn) return c.json({ error: 'Connection not found' }, 404);
+    const parsed = ToggleConnectionModelSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid payload', issues: parsed.error.issues }, 400);
+    }
+    const record = runtime.repos.setConnectionModelDisabled(
+      conn.id,
+      conn.providerId,
+      parsed.data.modelId,
+      parsed.data.disabled
+    );
+    const matrix = buildProviderModelsMatrix(conn.providerId);
+    return c.json({ ok: true, record, matrix });
   });
 
   app.post('/api/admin/plugins/yaml', async (c) => {

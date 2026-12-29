@@ -335,4 +335,105 @@ models:
     expect(statuses[0]?.utilization).toBe(1);
     expect(statuses[0]?.isDraining).toBe(true);
   });
+
+  it('isolates a disabled (account, model) without breaking other accounts, other models, or combo chains', () => {
+    const reg = new PluginRegistry();
+    reg.register(
+      defineProvider({
+        manifest: {
+          id: 'tokenlab-test',
+          name: 'TokenLab Test',
+          version: '1.0.0',
+          tier: 'free',
+          category: 'free',
+          capabilities: ['chat', 'stream'],
+          authModes: ['apiKey'],
+          authFields: [],
+        },
+        staticModels: [{ id: 'model-a' }, { id: 'model-b' }],
+        async *chat(): AsyncIterable<IREvent> {
+          yield { type: 'finish', reason: 'stop' };
+        },
+      })
+    );
+    const budget = new BudgetEngine();
+    const breakers = new CircuitBreakerMap();
+    const planner = new RoutePlanner();
+    const connections = [
+      {
+        id: 'c1',
+        providerId: 'tokenlab-test',
+        label: 'Account #1',
+        priority: 1,
+        enabled: true,
+        status: 'healthy',
+        credential: {},
+        settings: {},
+        disabledModels: ['model-a'],
+      },
+      {
+        id: 'c2',
+        providerId: 'tokenlab-test',
+        label: 'Account #2',
+        priority: 2,
+        enabled: true,
+        status: 'healthy',
+        credential: {},
+        settings: {},
+      },
+    ];
+    const combos = [
+      {
+        id: 'combo_1',
+        name: 'smart-chain',
+        strategy: 'priority',
+        stickySession: false,
+        continuationMode: 'full' as const,
+        steps: [
+          { id: 's1', target: 'tokenlab-test/model-a' },
+          { id: 's2', target: 'tokenlab-test/model-b' },
+        ],
+      },
+    ];
+
+    // Direct model-a skips only c1, routes to c2
+    const directA = planner.buildPlan({
+      requestedModel: 'tokenlab-test/model-a',
+      connections,
+      combos,
+      registry: reg,
+      budget,
+      breakers,
+    });
+    expect(directA.candidates.map((x) => `${x.connection.id}:${x.model}`)).toEqual(['c2:model-a']);
+    expect(directA.skipped).toEqual([
+      { connectionId: 'c1', providerId: 'tokenlab-test', model: 'model-a', reason: 'Model disabled on account' },
+    ]);
+
+    // Direct model-b still uses c1 first!
+    const directB = planner.buildPlan({
+      requestedModel: 'tokenlab-test/model-b',
+      connections,
+      combos,
+      registry: reg,
+      budget,
+      breakers,
+    });
+    expect(directB.candidates.map((x) => `${x.connection.id}:${x.model}`)).toEqual(['c1:model-b', 'c2:model-b']);
+
+    // Combo chain seamlessly skips c1:model-a while preserving c2:model-a and both model-b fallbacks
+    const chain = planner.buildPlan({
+      requestedModel: 'combo/smart-chain',
+      connections,
+      combos,
+      registry: reg,
+      budget,
+      breakers,
+    });
+    expect(chain.candidates.map((x) => `${x.connection.id}:${x.model}`)).toEqual([
+      'c2:model-a',
+      'c1:model-b',
+      'c2:model-b',
+    ]);
+  });
 });

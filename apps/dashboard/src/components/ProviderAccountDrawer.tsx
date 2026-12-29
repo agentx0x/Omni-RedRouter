@@ -1,19 +1,24 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ExternalLink, Globe, KeyRound, Layers, Plus, Search, ShieldCheck, X, Zap } from 'lucide-react';
+import { ExternalLink, Plus, Search, X, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch, type OverviewData, type ProviderItem } from '../lib/api';
 import { ConnectedAccountCard } from './ConnectedAccountCard';
 import { ProviderEmblem } from './ProviderEmblem';
-import { classifyConnection, getTierBadgeClasses, resolveProviderWebsite, resolveVibrantColor } from './ProviderCard';
+import { classifyConnection, resolveProviderWebsite, resolveVibrantColor } from './ProviderCard';
+import { ProviderModelsPanel } from './ProviderModelsPanel';
 
 type ConnectionItem = OverviewData['connections'][number];
+
+export type ProviderDrawerTab = 'accounts' | 'models';
 
 export function ProviderAccountDrawer({
   provider,
   providerIndex,
   connections,
   initialShowAdd = false,
+  activeTab,
+  onTabChange,
   onClose,
   onRefresh,
   onAccountEvent,
@@ -22,6 +27,8 @@ export function ProviderAccountDrawer({
   providerIndex: number;
   connections: ConnectionItem[];
   initialShowAdd?: boolean;
+  activeTab: ProviderDrawerTab;
+  onTabChange: (tab: ProviderDrawerTab) => void;
   onClose: () => void;
   onRefresh: () => void;
   onAccountEvent?: (providerId: string, tone: 'emerald' | 'orange') => void;
@@ -33,7 +40,6 @@ export function ProviderAccountDrawer({
   const [drawerSearch, setDrawerSearch] = useState('');
   const [testAllTick, setTestAllTick] = useState(0);
 
-  // Initialize defaults whenever provider or add form opens
   useEffect(() => {
     const defaults: Record<string, string> = {};
     for (const f of provider.manifest.authFields) {
@@ -45,9 +51,8 @@ export function ProviderAccountDrawer({
 
   useEffect(() => {
     setShowAddForm(initialShowAdd || connections.length === 0);
-  }, [provider.manifest.id, initialShowAdd]);
+  }, [provider.manifest.id, initialShowAdd, connections.length]);
 
-  // Close drawer on Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -63,21 +68,20 @@ export function ProviderAccountDrawer({
       .sort((a, b) => a.priority - b.priority || a.label.localeCompare(b.label));
   }, [connections, drawerSearch]);
 
-  const healthCounts = useMemo(() => {
-    let healthy = 0;
-    let degraded = 0;
-    let paused = 0;
-    for (const c of connections) {
-      const st = classifyConnection(c);
-      if (st === 'healthy') healthy += 1;
-      else if (st === 'degraded') degraded += 1;
-      else paused += 1;
-    }
-    return { healthy, degraded, paused };
-  }, [connections]);
+  const degradedCount = useMemo(
+    () => connections.filter((c) => classifyConnection(c) === 'degraded').length,
+    [connections]
+  );
+
+  const accountsSignature = useMemo(
+    () => connections.map((c) => `${c.id}:${c.enabled ? 1 : 0}:${c.priority}`).join(','),
+    [connections]
+  );
 
   const accent = resolveVibrantColor(provider, providerIndex);
   const website = resolveProviderWebsite(provider);
+  const modelCount = provider.discoveredModelsCount ?? provider.staticModels.length;
+  const modelIssuesCount = provider.modelIssuesCount ?? 0;
 
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,29 +109,27 @@ export function ProviderAccountDrawer({
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
-      {/* Backdrop */}
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
-        transition={{ duration: 0.2 }}
+        transition={{ duration: 0.18 }}
         onClick={onClose}
-        className="fixed inset-0 bg-black/60 backdrop-blur-[2px]"
+        className="fixed inset-0 bg-black/60"
       />
 
-      {/* Slide-over Panel */}
       <motion.aside
         role="dialog"
         aria-modal="true"
-        aria-label={`Manage ${provider.manifest.name} accounts`}
+        aria-label={`Manage ${provider.manifest.name}`}
         initial={{ x: '100%' }}
         animate={{ x: 0 }}
         exit={{ x: '100%' }}
-        transition={{ duration: 0.28, ease: [0.23, 1, 0.32, 1] }}
-        className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+        transition={{ duration: 0.24, ease: [0.23, 1, 0.32, 1] }}
+        className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-zinc-800 bg-zinc-950"
       >
         {/* Header */}
-        <div className="border-b border-zinc-800/90 px-5 py-4">
+        <div className="border-b border-zinc-800 px-5 pt-4 pb-0">
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 items-center gap-3">
               <ProviderEmblem providerId={provider.manifest.id} accent={accent} hovered />
@@ -136,20 +138,20 @@ export function ProviderAccountDrawer({
                   <h2 className="truncate text-base font-semibold tracking-tight text-zinc-100">
                     {provider.manifest.name}
                   </h2>
-                  <span
-                    className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium capitalize ${getTierBadgeClasses(provider.manifest.tier)}`}
-                  >
-                    {provider.manifest.tier}
-                  </span>
-                </div>
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-zinc-400">
-                  <span className="font-mono text-[11px] text-zinc-500">{provider.manifest.id}</span>
-                  {provider.staticModels.length > 0 && (
-                    <span className="inline-flex items-center gap-1">
-                      <Layers className="h-3 w-3 text-zinc-500" />
-                      {provider.staticModels.length} models
+                  {degradedCount > 0 && (
+                    <span className="shrink-0 rounded-md border border-orange-500/40 bg-orange-500/10 px-1.5 py-0.5 font-mono text-[11px] text-orange-300 tabular-nums">
+                      {degradedCount} degraded
                     </span>
                   )}
+                  {modelIssuesCount > 0 && (
+                    <span className="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[11px] text-amber-300 tabular-nums">
+                      {modelIssuesCount} model {modelIssuesCount === 1 ? 'issue' : 'issues'}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-3 text-xs text-zinc-400">
+                  <span className="font-mono text-[11px] text-zinc-500">{provider.manifest.id}</span>
+                  <span className="capitalize text-zinc-500">{provider.manifest.tier}</span>
                   {website && (
                     <a
                       href={website.url}
@@ -157,9 +159,8 @@ export function ProviderAccountDrawer({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-zinc-300 transition-colors hover:text-red-400"
                     >
-                      <Globe className="h-3 w-3 text-zinc-500" />
                       <span>{website.host}</span>
-                      <ExternalLink className="h-2.5 w-2.5 text-zinc-500" />
+                      <ExternalLink className="h-3 w-3 text-zinc-500" />
                     </a>
                   )}
                 </div>
@@ -176,191 +177,217 @@ export function ProviderAccountDrawer({
             </button>
           </div>
 
-          {/* Health summary & quick actions */}
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-              <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-zinc-300 tabular-nums">
-                {connections.length} {connections.length === 1 ? 'account' : 'accounts'}
+          {/* Drawer Tabs */}
+          <div role="tablist" aria-label="Provider sections" className="mt-4 flex items-center gap-5">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'accounts'}
+              onClick={() => onTabChange('accounts')}
+              className={`relative pb-2.5 text-xs transition-colors ${
+                activeTab === 'accounts' ? 'text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <span>Accounts</span>
+                <span className="font-mono text-[11px] text-zinc-500 tabular-nums">{connections.length}</span>
               </span>
-              {healthCounts.healthy > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-emerald-300 tabular-nums">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  {healthCounts.healthy} healthy
-                </span>
-              )}
-              {healthCounts.degraded > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-orange-500/40 bg-orange-500/12 px-2 py-0.5 text-orange-300 tabular-nums">
-                  <span className="h-1.5 w-1.5 rounded-full bg-orange-400" />
-                  {healthCounts.degraded} degraded
-                </span>
-              )}
-              {healthCounts.paused > 0 && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 text-zinc-400 tabular-nums">
-                  {healthCounts.paused} paused
-                </span>
-              )}
-            </div>
+              {activeTab === 'accounts' && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-red-500" />}
+            </button>
 
-            <div className="flex items-center gap-1.5">
-              {connections.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setTestAllTick((t) => t + 1)}
-                  className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
-                >
-                  <Zap className="h-3.5 w-3.5 text-emerald-300" />
-                  Test All
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowAddForm((v) => !v)}
-                className={`omni-press inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                  showAddForm
-                    ? 'border border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
-                    : 'bg-red-600 text-white hover:bg-red-500'
-                }`}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                {showAddForm ? 'Hide form' : 'Add account'}
-              </button>
-            </div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'models'}
+              onClick={() => onTabChange('models')}
+              className={`relative pb-2.5 text-xs transition-colors ${
+                activeTab === 'models' ? 'text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <span>Models</span>
+                <span className="font-mono text-[11px] text-zinc-500 tabular-nums">{modelCount}</span>
+                {modelIssuesCount > 0 && (
+                  <span className="rounded bg-amber-500/20 px-1 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
+                    {modelIssuesCount}
+                  </span>
+                )}
+              </span>
+              {activeTab === 'models' && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-red-500" />}
+            </button>
           </div>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {/* Inline Collapsible Add Account Form (no nested modals) */}
-          <AnimatePresence initial={false}>
-            {showAddForm && (
-              <motion.form
-                key="add-account-form"
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
-                onSubmit={handleSaveAccount}
-                className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/75"
-              >
-                <div className="space-y-3 p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                      <KeyRound className="h-3.5 w-3.5 text-red-400" />
-                      Connect new {provider.manifest.name} account
-                    </div>
-                    <span className="inline-flex items-center gap-1 font-mono text-[10px] text-zinc-500">
-                      <ShieldCheck className="h-3 w-3 text-emerald-400" />
-                      AES-256-GCM
-                    </span>
-                  </div>
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto px-5 py-4">
+          {activeTab === 'models' ? (
+            <ProviderModelsPanel
+              provider={provider}
+              accountsSignature={accountsSignature}
+              onMatrixChanged={onRefresh}
+              onAddAccount={() => {
+                onTabChange('accounts');
+                setShowAddForm(true);
+              }}
+            />
+          ) : (
+            <div className="space-y-4">
+              {/* Accounts Toolbar */}
+              <div className="flex items-center justify-between gap-2">
+                {connections.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setTestAllTick((t) => t + 1)}
+                    className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-600 hover:bg-zinc-800"
+                  >
+                    <Zap className="h-3.5 w-3.5 text-emerald-400" />
+                    Test all
+                  </button>
+                ) : (
+                  <span />
+                )}
 
-                  <div>
-                    <label className="text-[11px] text-zinc-400">Account Label</label>
-                    <input
-                      value={label}
-                      onChange={(e) => setLabel(e.target.value)}
-                      placeholder={`${provider.manifest.name} #${connections.length + 1}`}
-                      className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition-colors focus:border-red-500/70"
-                    />
-                  </div>
-
-                  {provider.manifest.authFields.map((f) => (
-                    <div key={f.name}>
-                      <label className="text-[11px] text-zinc-400">{f.label}</label>
-                      {f.type === 'select' && f.options ? (
-                        <select
-                          value={fields[f.name] ?? String(f.default ?? '')}
-                          onChange={(e) => setFields((prev) => ({ ...prev, [f.name]: e.target.value }))}
-                          className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-red-500/70"
-                        >
-                          {f.options.map((o) => (
-                            <option key={o.value} value={o.value}>
-                              {o.label}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          type={f.type === 'secret' ? 'password' : 'text'}
-                          placeholder={f.placeholder}
-                          value={fields[f.name] ?? ''}
-                          onChange={(e) => setFields((prev) => ({ ...prev, [f.name]: e.target.value }))}
-                          className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition-colors focus:border-red-500/70"
-                        />
-                      )}
-                    </div>
-                  ))}
-
-                  <div className="flex justify-end gap-2 pt-1">
-                    {connections.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowAddForm(false)}
-                        className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
-                      >
-                        Cancel
-                      </button>
-                    )}
-                    <button
-                      type="submit"
-                      disabled={saving}
-                      className="omni-press rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-60"
-                    >
-                      {saving ? 'Saving...' : 'Save Account'}
-                    </button>
-                  </div>
-                </div>
-              </motion.form>
-            )}
-          </AnimatePresence>
-
-          {/* Search inside drawer when pool grows large (6+ accounts) */}
-          {connections.length >= 6 && (
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-              <input
-                value={drawerSearch}
-                onChange={(e) => setDrawerSearch(e.target.value)}
-                placeholder={`Filter ${connections.length} ${provider.manifest.name} accounts...`}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 py-2 pr-8 pl-9 text-xs text-zinc-100 outline-none focus:border-red-500/60"
-              />
-              {drawerSearch && (
                 <button
                   type="button"
-                  onClick={() => setDrawerSearch('')}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-200"
+                  onClick={() => setShowAddForm((v) => !v)}
+                  className={`omni-press inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                    showAddForm
+                      ? 'border border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                      : 'bg-red-600 text-white hover:bg-red-500'
+                  }`}
                 >
-                  <X className="h-3 w-3" />
+                  <Plus className="h-3.5 w-3.5" />
+                  {showAddForm ? 'Hide form' : 'Add account'}
                 </button>
-              )}
-            </div>
-          )}
+              </div>
 
-          {/* Account List */}
-          {connections.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/35 px-4 py-8 text-center">
-              <p className="text-xs font-medium text-zinc-300">No {provider.manifest.name} accounts connected yet</p>
-              <p className="mt-1 text-[11px] text-zinc-500">
-                Add one or more accounts above to pool rate limits and enable automatic failover.
-              </p>
-            </div>
-          ) : sortedConnections.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/35 px-4 py-6 text-center text-xs text-zinc-400">
-              No accounts match "{drawerSearch}".
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {sortedConnections.map((c, idx) => (
-                <ConnectedAccountCard
-                  key={c.id}
-                  connection={c}
-                  onRefresh={onRefresh}
-                  testTrigger={testAllTick}
-                  testDelayMs={idx * 130}
-                  hasQuotaSync={provider.hasQuotaSync}
-                  onTestFinished={(ok) => onAccountEvent?.(provider.manifest.id, ok ? 'emerald' : 'orange')}
-                />
-              ))}
+              {/* Inline Collapsible Add Account Form */}
+              <AnimatePresence initial={false}>
+                {showAddForm && (
+                  <motion.form
+                    key="add-account-form"
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto' }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+                    onSubmit={handleSaveAccount}
+                    className="overflow-hidden rounded-xl bg-zinc-900/80"
+                  >
+                    <div className="space-y-3 p-4">
+                      <div className="text-xs font-semibold text-zinc-100">
+                        Add {provider.manifest.name} account
+                      </div>
+
+                      <div>
+                        <label className="text-xs text-zinc-400">Account label</label>
+                        <input
+                          value={label}
+                          onChange={(e) => setLabel(e.target.value)}
+                          placeholder={`${provider.manifest.name} #${connections.length + 1}`}
+                          className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition-colors focus:border-red-500/70"
+                        />
+                      </div>
+
+                      {provider.manifest.authFields.map((f) => (
+                        <div key={f.name}>
+                          <label className="text-xs text-zinc-400">{f.label}</label>
+                          {f.type === 'select' && f.options ? (
+                            <select
+                              value={fields[f.name] ?? String(f.default ?? '')}
+                              onChange={(e) => setFields((prev) => ({ ...prev, [f.name]: e.target.value }))}
+                              className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-red-500/70"
+                            >
+                              {f.options.map((o) => (
+                                <option key={o.value} value={o.value}>
+                                  {o.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type={f.type === 'secret' ? 'password' : 'text'}
+                              placeholder={f.placeholder}
+                              value={fields[f.name] ?? ''}
+                              onChange={(e) => setFields((prev) => ({ ...prev, [f.name]: e.target.value }))}
+                              className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition-colors focus:border-red-500/70"
+                            />
+                          )}
+                        </div>
+                      ))}
+
+                      <div className="flex justify-end gap-2 pt-1">
+                        {connections.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAddForm(false)}
+                            className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                        <button
+                          type="submit"
+                          disabled={saving}
+                          className="omni-press rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-60"
+                        >
+                          {saving ? 'Saving...' : 'Save account'}
+                        </button>
+                      </div>
+                    </div>
+                  </motion.form>
+                )}
+              </AnimatePresence>
+
+              {/* Drawer Account Search */}
+              {connections.length >= 6 && (
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    value={drawerSearch}
+                    onChange={(e) => setDrawerSearch(e.target.value)}
+                    placeholder="Filter accounts"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-2 pr-8 pl-9 text-xs text-zinc-100 outline-none focus:border-red-500/60"
+                  />
+                  {drawerSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setDrawerSearch('')}
+                      aria-label="Clear account filter"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-200"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Account List */}
+              {connections.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-4 py-8 text-center">
+                  <p className="text-xs font-medium text-zinc-200">No accounts connected</p>
+                  <p className="mt-1 text-xs text-zinc-500">
+                    Add an account to route requests, pool rate limits, and check available models.
+                  </p>
+                </div>
+              ) : sortedConnections.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-4 py-6 text-center text-xs text-zinc-400">
+                  No accounts match "{drawerSearch}".
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {sortedConnections.map((c, idx) => (
+                    <ConnectedAccountCard
+                      key={c.id}
+                      connection={c}
+                      onRefresh={onRefresh}
+                      testTrigger={testAllTick}
+                      testDelayMs={idx * 120}
+                      hasQuotaSync={provider.hasQuotaSync}
+                      onTestFinished={(ok) => onAccountEvent?.(provider.manifest.id, ok ? 'emerald' : 'orange')}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -99,8 +99,32 @@ export interface ConnectionRecord {
   settings: Record<string, unknown>;
   lastError: string | null;
   cooldownUntil: number | null;
+  disabledModels?: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface ProviderModelRecord {
+  providerId: string;
+  modelId: string;
+  displayName: string;
+  contextWindow: number | null;
+  source: string;
+  discoveredAt: number;
+}
+
+export type ConnectionModelStatus = 'alive' | 'dead' | 'degraded' | 'untested';
+
+export interface ConnectionModelHealthRecord {
+  connectionId: string;
+  providerId: string;
+  modelId: string;
+  status: ConnectionModelStatus;
+  disabled: boolean;
+  latencyMs: number | null;
+  errorClass: string | null;
+  lastError: string | null;
+  checkedAt: number;
 }
 
 export interface ComboStepRecord {
@@ -291,12 +315,26 @@ export class OmniRepositories {
       ? this.db.sqlite.prepare('SELECT * FROM connections WHERE provider_id = ? ORDER BY priority ASC, created_at ASC')
       : this.db.sqlite.prepare('SELECT * FROM connections ORDER BY priority ASC, created_at ASC');
     const rows = (providerId ? stmt.all(providerId) : stmt.all()) as Record<string, unknown>[];
-    return rows.map((r) => this.mapConnection(r));
+    const disabledMap = this.getDisabledModelMap(providerId);
+    return rows.map((r) => {
+      const conn = this.mapConnection(r);
+      const disabled = disabledMap.get(conn.id);
+      if (disabled && disabled.length > 0) conn.disabledModels = disabled;
+      return conn;
+    });
   }
 
   getConnection(id: string): ConnectionRecord | null {
     const row = this.db.sqlite.prepare('SELECT * FROM connections WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapConnection(row) : null;
+    if (!row) return null;
+    const conn = this.mapConnection(row);
+    const disabledRows = this.db.sqlite
+      .prepare('SELECT model_id FROM connection_model_health WHERE connection_id = ? AND disabled = 1')
+      .all(id) as Array<{ model_id: string }>;
+    if (disabledRows.length > 0) {
+      conn.disabledModels = disabledRows.map((d) => String(d.model_id));
+    }
+    return conn;
   }
 
   createConnection(input: {
@@ -372,8 +410,180 @@ export class OmniRepositories {
   }
 
   deleteConnection(id: string): boolean {
+    this.db.sqlite.prepare('DELETE FROM connection_model_health WHERE connection_id = ?').run(id);
     const res = this.db.sqlite.prepare('DELETE FROM connections WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  // --- Discovered Provider Models & Per-Account Model Health ---
+  private getDisabledModelMap(providerId?: string): Map<string, string[]> {
+    const stmt = providerId
+      ? this.db.sqlite.prepare(
+          'SELECT connection_id, model_id FROM connection_model_health WHERE disabled = 1 AND provider_id = ?'
+        )
+      : this.db.sqlite.prepare('SELECT connection_id, model_id FROM connection_model_health WHERE disabled = 1');
+    const rows = (providerId ? stmt.all(providerId) : stmt.all()) as Array<Record<string, unknown>>;
+    const map = new Map<string, string[]>();
+    for (const r of rows) {
+      const cid = String(r.connection_id);
+      const list = map.get(cid) ?? [];
+      list.push(String(r.model_id));
+      map.set(cid, list);
+    }
+    return map;
+  }
+
+  upsertProviderModels(
+    providerId: string,
+    models: Array<{ id: string; name?: string; contextWindow?: number }>,
+    source: 'fetched' | 'manual' = 'fetched'
+  ): number {
+    const now = Date.now();
+    const stmt = this.db.sqlite.prepare(
+      `INSERT INTO provider_models (provider_id, model_id, display_name, context_window, source, discovered_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(provider_id, model_id) DO UPDATE SET
+         display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE provider_models.display_name END,
+         context_window = COALESCE(excluded.context_window, provider_models.context_window),
+         source = excluded.source,
+         discovered_at = excluded.discovered_at`
+    );
+    let count = 0;
+    for (const m of models) {
+      const modelId = m.id.trim();
+      if (!modelId) continue;
+      stmt.run(providerId, modelId, (m.name ?? modelId).trim(), m.contextWindow ?? null, source, now);
+      count += 1;
+    }
+    return count;
+  }
+
+  listProviderModels(providerId?: string): ProviderModelRecord[] {
+    const stmt = providerId
+      ? this.db.sqlite.prepare('SELECT * FROM provider_models WHERE provider_id = ? ORDER BY model_id ASC')
+      : this.db.sqlite.prepare('SELECT * FROM provider_models ORDER BY provider_id ASC, model_id ASC');
+    const rows = (providerId ? stmt.all(providerId) : stmt.all()) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      providerId: String(r.provider_id),
+      modelId: String(r.model_id),
+      displayName: String(r.display_name || r.model_id),
+      contextWindow: r.context_window != null ? Number(r.context_window) : null,
+      source: String(r.source || 'fetched'),
+      discoveredAt: Number(r.discovered_at),
+    }));
+  }
+
+  upsertConnectionModelHealth(input: {
+    connectionId: string;
+    providerId: string;
+    modelId: string;
+    status: ConnectionModelStatus;
+    disabled: boolean;
+    latencyMs?: number | null;
+    errorClass?: string | null;
+    lastError?: string | null;
+    checkedAt?: number;
+  }): ConnectionModelHealthRecord {
+    const checkedAt = input.checkedAt ?? Date.now();
+    this.db.sqlite
+      .prepare(
+        `INSERT INTO connection_model_health
+          (connection_id, provider_id, model_id, status, disabled, latency_ms, error_class, last_error, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, model_id) DO UPDATE SET
+          provider_id = excluded.provider_id,
+          status = excluded.status,
+          disabled = excluded.disabled,
+          latency_ms = excluded.latency_ms,
+          error_class = excluded.error_class,
+          last_error = excluded.last_error,
+          checked_at = excluded.checked_at`
+      )
+      .run(
+        input.connectionId,
+        input.providerId,
+        input.modelId,
+        input.status,
+        input.disabled ? 1 : 0,
+        input.latencyMs ?? null,
+        input.errorClass ?? null,
+        input.lastError ?? null,
+        checkedAt
+      );
+    return {
+      connectionId: input.connectionId,
+      providerId: input.providerId,
+      modelId: input.modelId,
+      status: input.status,
+      disabled: input.disabled,
+      latencyMs: input.latencyMs ?? null,
+      errorClass: input.errorClass ?? null,
+      lastError: input.lastError ?? null,
+      checkedAt,
+    };
+  }
+
+  setConnectionModelDisabled(
+    connectionId: string,
+    providerId: string,
+    modelId: string,
+    disabled: boolean
+  ): ConnectionModelHealthRecord {
+    const existing = this.db.sqlite
+      .prepare('SELECT * FROM connection_model_health WHERE connection_id = ? AND model_id = ?')
+      .get(connectionId, modelId) as Record<string, unknown> | undefined;
+    if (existing) {
+      const nextStatus: ConnectionModelStatus = disabled
+        ? (String(existing.status) as ConnectionModelStatus)
+        : existing.status === 'dead'
+          ? 'untested'
+          : (String(existing.status) as ConnectionModelStatus);
+      const now = Date.now();
+      this.db.sqlite
+        .prepare(
+          'UPDATE connection_model_health SET disabled = ?, status = ?, checked_at = ? WHERE connection_id = ? AND model_id = ?'
+        )
+        .run(disabled ? 1 : 0, nextStatus, now, connectionId, modelId);
+      return {
+        connectionId,
+        providerId: String(existing.provider_id),
+        modelId,
+        status: nextStatus,
+        disabled,
+        latencyMs: existing.latency_ms != null ? Number(existing.latency_ms) : null,
+        errorClass: existing.error_class ? String(existing.error_class) : null,
+        lastError: existing.last_error ? String(existing.last_error) : null,
+        checkedAt: now,
+      };
+    }
+    return this.upsertConnectionModelHealth({
+      connectionId,
+      providerId,
+      modelId,
+      status: 'untested',
+      disabled,
+      latencyMs: null,
+      errorClass: null,
+      lastError: null,
+    });
+  }
+
+  listConnectionModelHealth(providerId?: string): ConnectionModelHealthRecord[] {
+    const stmt = providerId
+      ? this.db.sqlite.prepare('SELECT * FROM connection_model_health WHERE provider_id = ?')
+      : this.db.sqlite.prepare('SELECT * FROM connection_model_health');
+    const rows = (providerId ? stmt.all(providerId) : stmt.all()) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      connectionId: String(r.connection_id),
+      providerId: String(r.provider_id),
+      modelId: String(r.model_id),
+      status: String(r.status || 'untested') as ConnectionModelStatus,
+      disabled: Number(r.disabled) === 1,
+      latencyMs: r.latency_ms != null ? Number(r.latency_ms) : null,
+      errorClass: r.error_class ? String(r.error_class) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+      checkedAt: Number(r.checked_at),
+    }));
   }
 
   private mapConnection(row: Record<string, unknown>): ConnectionRecord {

@@ -458,4 +458,158 @@ describe('@omni/gateway E2E', () => {
 
     runtime.close();
   });
+
+  it('fetches provider models, checks health across accounts, highlights partial/dead states, and isolates bad account models from chains', async () => {
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [{ id: 'live-model-ok' }, { id: 'live-model-partial' }, { id: 'live-model-dead' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/chat/completions')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        if (body.model === 'live-model-dead') {
+          return new Response(JSON.stringify({ error: { message: 'Model not found' } }), { status: 404 });
+        }
+        if (body.model === 'live-model-partial' && auth.includes('acct_1_key')) {
+          return new Response(JSON.stringify({ error: { message: 'Model permission denied' } }), { status: 403 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'chatcmpl_probe',
+            object: 'chat.completion',
+            model: body.model ?? 'unknown',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const runtime = new OmniRuntime({ dataDir: ':memory:', watchPlugins: false, fetchImpl: mockFetch });
+    const app = createGatewayApp(runtime, { requireApiKey: false });
+    const cookie = await authCookie(app);
+
+    const c1Res = await app.request('/api/admin/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'amd-tokenlab', label: 'AMD #1', priority: 1, credential: { apiKey: 'acct_1_key' } }),
+    });
+    const { connection: c1 } = (await c1Res.json()) as { connection: { id: string } };
+    const c2Res = await app.request('/api/admin/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'amd-tokenlab', label: 'AMD #2', priority: 2, credential: { apiKey: 'acct_2_key' } }),
+    });
+    const { connection: c2 } = (await c2Res.json()) as { connection: { id: string } };
+
+    // 1. Fetch live models
+    const fetchRes = await app.request('/api/admin/providers/amd-tokenlab/models/fetch', {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    expect(fetchRes.status).toBe(200);
+    const fetchJson = (await fetchRes.json()) as {
+      ok: boolean;
+      fetchedCount: number;
+      matrix: { models: Array<{ id: string }> };
+    };
+    expect(fetchJson.ok).toBe(true);
+    expect(fetchJson.fetchedCount).toBe(3);
+    expect(fetchJson.matrix.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['live-model-ok', 'live-model-partial', 'live-model-dead'])
+    );
+
+    // Discovered models appear in /v1/models
+    const v1ModelsRes = await app.request('/v1/models');
+    const v1Models = (await v1ModelsRes.json()) as { data: Array<{ id: string }> };
+    expect(v1Models.data.some((m) => m.id === 'amd-tokenlab/live-model-ok')).toBe(true);
+
+    // 2. Check all three live models across both accounts
+    for (const modelId of ['live-model-ok', 'live-model-partial', 'live-model-dead']) {
+      const checkRes = await app.request('/api/admin/providers/amd-tokenlab/models/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ modelId }),
+      });
+      expect(checkRes.status).toBe(200);
+    }
+
+    const matrixRes = await app.request('/api/admin/providers/amd-tokenlab/models', {
+      headers: { Cookie: cookie },
+    });
+    const matrix = (await matrixRes.json()) as {
+      models: Array<{
+        id: string;
+        aggregate: string;
+        aliveCount: number;
+        deadCount: number;
+        accounts: Array<{ connectionId: string; status: string; disabled: boolean }>;
+      }>;
+    };
+
+    const mOk = matrix.models.find((m) => m.id === 'live-model-ok')!;
+    const mPartial = matrix.models.find((m) => m.id === 'live-model-partial')!;
+    const mDead = matrix.models.find((m) => m.id === 'live-model-dead')!;
+
+    expect(mOk.aggregate).toBe('alive');
+    expect(mOk.aliveCount).toBe(2);
+
+    expect(mPartial.aggregate).toBe('partial');
+    expect(mPartial.aliveCount).toBe(1);
+    expect(mPartial.deadCount).toBe(1);
+    expect(mPartial.accounts.find((a) => a.connectionId === c1.id)?.disabled).toBe(true);
+    expect(mPartial.accounts.find((a) => a.connectionId === c2.id)?.disabled).toBe(false);
+
+    expect(mDead.aggregate).toBe('dead');
+    expect(mDead.deadCount).toBe(2);
+
+    // 3. Dry-run proves AMD #1 is isolated/skipped for live-model-partial while AMD #2 stays active in chain,
+    //    AND AMD #1 still serves live-model-ok normally!
+    const dryPartialRes = await app.request('/api/admin/routes/dry-run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ model: 'amd-tokenlab/live-model-partial' }),
+    });
+    const dryPartial = (await dryPartialRes.json()) as {
+      candidates: Array<{ connectionId: string }>;
+      skipped: Array<{ connectionId: string; reason: string }>;
+    };
+    expect(dryPartial.candidates.map((x) => x.connectionId)).toEqual([c2.id]);
+    expect(dryPartial.skipped.some((s) => s.connectionId === c1.id && s.reason.includes('disabled'))).toBe(true);
+
+    const dryOkRes = await app.request('/api/admin/routes/dry-run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ model: 'amd-tokenlab/live-model-ok' }),
+    });
+    const dryOk = (await dryOkRes.json()) as { candidates: Array<{ connectionId: string }> };
+    expect(dryOk.candidates.map((x) => x.connectionId)).toEqual([c1.id, c2.id]);
+
+    // 4. Re-enabling AMD #1 manually puts it back in the pool
+    const toggleRes = await app.request(`/api/admin/connections/${c1.id}/models`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ modelId: 'live-model-partial', disabled: false }),
+    });
+    expect(toggleRes.status).toBe(200);
+    const dryAfterToggle = (await (
+      await app.request('/api/admin/routes/dry-run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ model: 'amd-tokenlab/live-model-partial' }),
+      })
+    ).json()) as { candidates: Array<{ connectionId: string }> };
+    expect(dryAfterToggle.candidates.map((x) => x.connectionId)).toEqual([c1.id, c2.id]);
+
+    runtime.close();
+  });
 });
