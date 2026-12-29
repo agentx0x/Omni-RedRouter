@@ -3,7 +3,9 @@ import {
   anthropicCompatible,
   defineProvider,
   openAICompatible,
+  type CallContext,
   type ProviderModule,
+  type ProviderQuotaSnapshot,
 } from '@omni/provider-sdk';
 import { inferwayProvider } from '@omni/provider-inferway';
 import { generateWorkBuddyClientConfig, workbuddyProvider } from '@omni/provider-workbuddy';
@@ -168,6 +170,32 @@ const kimiProvider = defineProvider({
     { id: 'kimi-k2.5-thinking', name: 'Kimi K2.5 Thinking', family: 'kimi-k2', contextWindow: 256_000, pricing: { inputPerM: 0.6, outputPerM: 2.0 } },
   ],
   ...openAICompatible({ baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.moonshot.ai/v1') }),
+  async fetchQuota(ctx: CallContext): Promise<ProviderQuotaSnapshot[]> {
+    const apiKey = String(ctx.credential.apiKey ?? ctx.credential.accessToken ?? '');
+    if (!apiKey) return [];
+    const base = String(ctx.credential.baseUrl || 'https://api.moonshot.ai/v1').replace(/\/+$/, '');
+    const res = await ctx.fetch(`${base}/users/me/balance`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: ctx.signal,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: { available_balance?: number; voucher_balance?: number; cash_balance?: number };
+    };
+    const avail = Number(json.data?.available_balance);
+    if (!Number.isFinite(avail)) return [];
+    return [
+      {
+        windowKey: 'moonshot-balance',
+        used: 0,
+        limitVal: Math.max(0, avail),
+        unit: 'usd',
+        resetAt: null,
+        inferred: false,
+      },
+    ];
+  },
 });
 
 const opencodeFreeProvider = defineProvider({
@@ -380,6 +408,112 @@ const YAML_PRESETS: string[] = [
   `id: vertex\nname: Google Vertex AI\nbaseUrl: https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT/locations/us-central1/endpoints/openapi\ntier: free\ncategory: freeTier\ncolor: "#4285F4"\nwebsite: https://console.cloud.google.com/vertex-ai`,
 ];
 
+const BUILTIN_QUOTA_FETCHERS: Record<string, (ctx: CallContext) => Promise<ProviderQuotaSnapshot[]>> = {
+  openrouter: async (ctx) => {
+    const apiKey = String(ctx.credential.apiKey ?? '');
+    if (!apiKey) return [];
+    const base = String(ctx.credential.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+    const res = await ctx.fetch(`${base}/auth/key`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: ctx.signal,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: { usage?: number; limit?: number | null; limit_remaining?: number | null };
+    };
+    const d = json.data;
+    if (!d) return [];
+    const used = Number(d.usage ?? 0);
+    const limit = d.limit != null ? Number(d.limit) : null;
+    const rem = d.limit_remaining != null ? Number(d.limit_remaining) : null;
+    if (limit != null && Number.isFinite(limit) && limit > 0) {
+      return [
+        {
+          windowKey: 'openrouter-credits',
+          used: Number.isFinite(used) ? Math.max(0, used) : 0,
+          limitVal: limit,
+          unit: 'usd',
+          resetAt: null,
+          inferred: false,
+        },
+      ];
+    }
+    if (rem != null && Number.isFinite(rem)) {
+      return [
+        {
+          windowKey: 'openrouter-balance',
+          used: 0,
+          limitVal: Math.max(0, rem),
+          unit: 'usd',
+          resetAt: null,
+          inferred: false,
+        },
+      ];
+    }
+    return [];
+  },
+
+  deepseek: async (ctx) => {
+    const apiKey = String(ctx.credential.apiKey ?? '');
+    if (!apiKey) return [];
+    const base = String(ctx.credential.baseUrl || 'https://api.deepseek.com/v1')
+      .replace(/\/+$/, '')
+      .replace(/\/v1$/, '');
+    const res = await ctx.fetch(`${base}/user/balance`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: ctx.signal,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => ({}))) as {
+      balance_infos?: Array<{ currency?: string; total_balance?: string | number }>;
+    };
+    const infos = Array.isArray(json.balance_infos) ? json.balance_infos : [];
+    const snaps: ProviderQuotaSnapshot[] = [];
+    for (const info of infos) {
+      const total = Number(info.total_balance);
+      if (!Number.isFinite(total)) continue;
+      snaps.push({
+        windowKey: 'deepseek-balance',
+        used: 0,
+        limitVal: Math.max(0, total),
+        unit: String(info.currency || 'USD').toLowerCase(),
+        resetAt: null,
+        inferred: false,
+      });
+    }
+    return snaps;
+  },
+
+  siliconflow: async (ctx) => {
+    const apiKey = String(ctx.credential.apiKey ?? '');
+    if (!apiKey) return [];
+    const base = String(ctx.credential.baseUrl || 'https://api.siliconflow.cn/v1').replace(/\/+$/, '');
+    const res = await ctx.fetch(`${base}/user/info`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: ctx.signal,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: { totalBalance?: string | number; balance?: string | number };
+    };
+    const total = Number(json.data?.totalBalance ?? json.data?.balance);
+    if (!Number.isFinite(total)) return [];
+    return [
+      {
+        windowKey: 'siliconflow-balance',
+        used: 0,
+        limitVal: Math.max(0, total),
+        unit: 'cny',
+        resetAt: null,
+        inferred: false,
+      },
+    ];
+  },
+};
+
 export function getBuiltinProviders(): ProviderModule[] {
   const dedicated: ProviderModule[] = [
     workbuddyProvider,
@@ -398,7 +532,11 @@ export function getBuiltinProviders(): ProviderModule[] {
     ollamaLocalProvider,
     selfhostedProvider,
   ];
-  const yamlCompiled = [...YAML_PRESETS, ...EXTENDED_YAML_PRESETS].map((y) => compileYamlProvider(y));
+  const yamlCompiled = [...YAML_PRESETS, ...EXTENDED_YAML_PRESETS].map((y) => {
+    const mod = compileYamlProvider(y);
+    const fetcher = BUILTIN_QUOTA_FETCHERS[mod.manifest.id];
+    return fetcher ? { ...mod, fetchQuota: fetcher } : mod;
+  });
   return [...dedicated, ...yamlCompiled];
 }
 

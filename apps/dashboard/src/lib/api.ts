@@ -113,12 +113,25 @@ export interface OverviewData {
       unit: string;
       used: number;
       reserved: number;
+      remaining?: number;
       limit: number;
       utilization: number;
       resetAt: number | null;
       isDraining: boolean;
+      isCapped?: boolean;
       inferred?: boolean;
+      manualOffset?: boolean;
+      exhaustedReason?: string;
       projectedExhaustionAt?: number | null;
+    }>;
+    snapshots?: Array<{
+      windowKey: string;
+      used: number;
+      limitVal: number;
+      unit: string;
+      resetAt: number | null;
+      inferred: boolean;
+      updatedAt: number;
     }>;
   }>;
   budgets: EnrichedBudgetItem[];

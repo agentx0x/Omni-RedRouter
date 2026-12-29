@@ -6,6 +6,7 @@ export * from './events/notifier.ts';
 export * from './plugins/yaml-compiler.ts';
 export * from './plugins/registry.ts';
 export * from './budget/budget-engine.ts';
+export * from './budget/rate-limit-headers.ts';
 export * from './router/circuit-breaker.ts';
 export * from './router/plan-builder.ts';
 export * from './router/auto-router.ts';

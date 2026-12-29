@@ -1,5 +1,6 @@
-import type { CallContext, ErrorClass, IREvent, IRRequest, IRUsage } from '@omni/provider-sdk';
+import type { CallContext, ErrorClass, IREvent, IRRequest, IRUsage, ProviderQuotaSnapshot } from '@omni/provider-sdk';
 import type { BudgetEngine } from '../budget/budget-engine.ts';
+import { parseRateLimitHeaders } from '../budget/rate-limit-headers.ts';
 import type { OmniEventBus } from '../events/event-bus.ts';
 import { sanitizeForProvider } from '../ir/sanitizer.ts';
 import { estimateInputTokens } from '../ir/tokenizer.ts';
@@ -47,6 +48,14 @@ export function trimContinuationOverlap(soFar: string, nextText: string): string
   return nextText;
 }
 
+export function isQuotaExhaustionSignal(errorClass: ErrorClass, message: string): boolean {
+  if (errorClass === 'quota_exhausted') return true;
+  if (errorClass !== 'rate_limit') return false;
+  return /\b(daily|day|monthly|quota|exhausted|insufficient|credit|balance|free[- ]?tier|token limit|exceeded your current quota|billing)\b/i.test(
+    message
+  );
+}
+
 export async function* executePlan(params: {
   request: IRRequest;
   candidates: RouteCandidate[];
@@ -60,6 +69,8 @@ export async function* executePlan(params: {
   fetchImpl?: typeof globalThis.fetch;
   resolveFetch?: (candidate: RouteCandidate) => typeof globalThis.fetch;
   signal?: AbortSignal;
+  onRateLimitSnapshots?: (connectionId: string, providerId: string, snapshots: ProviderQuotaSnapshot[]) => void;
+  onBudgetExhausted?: (connectionId: string, until: number, reason: string) => void;
   onSummary?: (summary: ExecutionSummary) => void;
 }): AsyncIterable<IREvent> {
   const tStart = Date.now();
@@ -232,6 +243,12 @@ export async function* executePlan(params: {
       settings: cand.connection.settings,
       signal: params.signal,
       fetch: params.resolveFetch ? params.resolveFetch(cand) : (params.fetchImpl ?? globalThis.fetch),
+      onRateLimitHeaders: (headers: Headers) => {
+        const snaps = parseRateLimitHeaders(headers);
+        if (snaps.length > 0) {
+          params.onRateLimitSnapshots?.(cand.connection.id, cand.providerId, snaps);
+        }
+      },
     };
 
     const attemptStart = Date.now();
@@ -337,13 +354,29 @@ export async function* executePlan(params: {
       );
       if (attemptErr.errorClass === 'rate_limit' || attemptErr.errorClass === 'quota_exhausted') {
         const acctScope = `account:${cand.connection.id}`;
-        params.budget.recordInferredExhaustion(acctScope);
+        const now = Date.now();
+        params.budget.recordInferredExhaustion(acctScope, now);
+
+        if (isQuotaExhaustionSignal(attemptErr.errorClass, attemptErr.message)) {
+          const nextReset = params.budget.resolveNextResetAt(acctScope, now);
+          const longRetryUntil =
+            attemptErr.retryAfterMs && attemptErr.retryAfterMs >= 10 * 60_000
+              ? now + attemptErr.retryAfterMs
+              : null;
+          const exhaustedUntil = nextReset ?? longRetryUntil;
+          if (exhaustedUntil && exhaustedUntil > now) {
+            const reason = 'Quota exhausted until reset';
+            params.budget.markExhaustedUntil(acctScope, exhaustedUntil, reason, now);
+            params.onBudgetExhausted?.(cand.connection.id, exhaustedUntil, reason);
+          }
+        }
+
         params.eventBus?.emit({
           type: 'quota.update',
-          ts: Date.now(),
+          ts: now,
           connectionId: cand.connection.id,
           providerId: cand.providerId,
-          utilization: Math.min(1, params.budget.getMaxUtilization(acctScope)),
+          utilization: Math.min(1, params.budget.getMaxUtilization(acctScope, now)),
           isDraining: true,
         });
       }

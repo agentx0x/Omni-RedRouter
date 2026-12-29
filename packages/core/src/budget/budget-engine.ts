@@ -33,6 +33,18 @@ export interface ReserveResult {
   blockedBy?: { scopeKey: string; windowId: string; reason: string };
 }
 
+export interface UsageOffsetEntry {
+  ts: number;
+  tokens: number;
+  requests: number;
+  usd: number;
+}
+
+export interface ExhaustedEntry {
+  until: number;
+  reason: string;
+}
+
 export interface WindowStatus {
   scopeKey: string;
   windowId: string;
@@ -49,6 +61,8 @@ export interface WindowStatus {
   isCapped: boolean;
   projectedExhaustionAt?: number | null;
   inferred?: boolean;
+  manualOffset?: boolean;
+  exhaustedReason?: string;
 }
 
 export interface HardCapCheck {
@@ -67,6 +81,8 @@ export class BudgetEngine {
   private readonly concurrencyCount = new Map<string, number>();
   private readonly inferredLimits = new Map<string, { limit: number; recordedAt: number }>();
   private readonly resetFloors = new Map<string, number>();
+  private readonly usageOffsets = new Map<string, UsageOffsetEntry>();
+  private readonly exhaustedUntil = new Map<string, ExhaustedEntry>();
 
   clearHistory(): void {
     this.history.clear();
@@ -91,6 +107,85 @@ export class BudgetEngine {
         this.resetFloors.set(k, v);
       }
     }
+  }
+
+  setUsageOffset(scopeKey: string, entry: UsageOffsetEntry): void {
+    this.usageOffsets.set(scopeKey, entry);
+  }
+
+  clearUsageOffset(scopeKey: string): void {
+    this.usageOffsets.delete(scopeKey);
+  }
+
+  setUsageOffsets(offsets: Record<string, UsageOffsetEntry>): void {
+    this.usageOffsets.clear();
+    for (const [k, v] of Object.entries(offsets)) {
+      if (v && typeof v.ts === 'number' && Number.isFinite(v.ts)) {
+        this.usageOffsets.set(k, {
+          ts: v.ts,
+          tokens: Number(v.tokens) || 0,
+          requests: Number(v.requests) || 0,
+          usd: Number(v.usd) || 0,
+        });
+      }
+    }
+  }
+
+  markExhaustedUntil(scopeKey: string, until: number, reason: string, now = Date.now()): void {
+    if (!Number.isFinite(until) || until <= now) {
+      this.exhaustedUntil.delete(scopeKey);
+      return;
+    }
+    this.exhaustedUntil.set(scopeKey, { until, reason });
+  }
+
+  clearExhausted(scopeKey: string): void {
+    this.exhaustedUntil.delete(scopeKey);
+  }
+
+  setExhaustedMap(entries: Record<string, ExhaustedEntry>): void {
+    this.exhaustedUntil.clear();
+    const now = Date.now();
+    for (const [k, v] of Object.entries(entries)) {
+      if (v && typeof v.until === 'number' && v.until > now) {
+        this.exhaustedUntil.set(k, { until: v.until, reason: String(v.reason || 'Quota exhausted until reset') });
+      }
+    }
+  }
+
+  getExhaustedUntil(scopeKey: string, now = Date.now()): ExhaustedEntry | undefined {
+    const ex = this.exhaustedUntil.get(scopeKey);
+    if (!ex) return undefined;
+    if (ex.until <= now) {
+      this.exhaustedUntil.delete(scopeKey);
+      return undefined;
+    }
+    return ex;
+  }
+
+  /**
+   * Returns the next calendar or rolling reset timestamp for a scope (preferring calendar windows).
+   */
+  resolveNextResetAt(scopeKey: string, now = Date.now()): number | null {
+    const list = this.policies.get(scopeKey) ?? [];
+    let calendarReset: number | null = null;
+    let rollingReset: number | null = null;
+    for (const policy of list) {
+      for (const win of policy.windows) {
+        if (win.kind === 'calendar') {
+          const { resetAt } = getWindowBounds(win, now);
+          if (resetAt != null && (calendarReset == null || resetAt < calendarReset)) {
+            calendarReset = resetAt;
+          }
+        } else if (win.kind === 'rolling' && (win.periodSeconds ?? 0) >= 3600) {
+          const { resetAt } = getWindowBounds(win, now);
+          if (resetAt != null && (rollingReset == null || resetAt < rollingReset)) {
+            rollingReset = resetAt;
+          }
+        }
+      }
+    }
+    return calendarReset ?? rollingReset;
   }
 
   /**
@@ -134,6 +229,15 @@ export class BudgetEngine {
    */
   isHardCapped(scopeKeys: string[], now = Date.now()): HardCapCheck {
     for (const scopeKey of scopeKeys) {
+      const ex = this.getExhaustedUntil(scopeKey, now);
+      if (ex) {
+        return {
+          capped: true,
+          scopeKey,
+          windowId: 'exhausted',
+          reason: ex.reason,
+        };
+      }
       const list = this.policies.get(scopeKey);
       if (!list) continue;
       for (const policy of list) {
@@ -217,6 +321,14 @@ export class BudgetEngine {
     let isDraining = false;
 
     for (const scopeKey of params.scopeKeys) {
+      const ex = this.getExhaustedUntil(scopeKey, now);
+      if (ex) {
+        return {
+          granted: false,
+          isDraining: true,
+          blockedBy: { scopeKey, windowId: 'exhausted', reason: ex.reason },
+        };
+      }
       const list = this.policies.get(scopeKey);
       if (!list) continue;
 
@@ -372,7 +484,7 @@ export class BudgetEngine {
           });
           continue;
         }
-        const { used, reserved, resetAt } = this.computeWindowUsage(scopeKey, win, now);
+        const { used, reserved, resetAt, hasManualOffset } = this.computeWindowUsage(scopeKey, win, now);
         const total = used + reserved;
         const remaining = Math.max(0, win.limit - total);
         const util = win.limit > 0 ? total / win.limit : 0;
@@ -401,6 +513,42 @@ export class BudgetEngine {
           isDraining: util >= policy.drainAt,
           isCapped,
           projectedExhaustionAt: proj,
+          manualOffset: hasManualOffset || undefined,
+        });
+      }
+    }
+
+    const ex = this.getExhaustedUntil(scopeKey, now);
+    if (ex) {
+      let appliedToExisting = false;
+      for (const w of out) {
+        if (w.kind !== 'concurrency') {
+          appliedToExisting = true;
+          w.used = Math.max(w.used, w.limit);
+          w.remaining = 0;
+          w.utilization = 1;
+          w.isDraining = true;
+          w.isCapped = true;
+          w.resetAt = w.resetAt ?? ex.until;
+          w.exhaustedReason = ex.reason;
+        }
+      }
+      if (!appliedToExisting) {
+        out.push({
+          scopeKey,
+          windowId: 'exhausted',
+          kind: 'calendar',
+          unit: 'tokens',
+          mode: 'hard',
+          used: 1,
+          reserved: 0,
+          remaining: 0,
+          limit: 1,
+          utilization: 1,
+          resetAt: ex.until,
+          isDraining: true,
+          isCapped: true,
+          exhaustedReason: ex.reason,
         });
       }
     }
@@ -455,7 +603,7 @@ export class BudgetEngine {
     scopeKey: string,
     win: DefaultBudgetWindow,
     now: number
-  ): { used: number; reserved: number; resetAt: number | null } {
+  ): { used: number; reserved: number; resetAt: number | null; hasManualOffset: boolean } {
     const { windowStart, resetAt } = getWindowBounds(win, now);
     const floor = this.resetFloors.get(scopeKey) ?? 0;
     const effectiveStart = Math.max(windowStart, floor);
@@ -469,6 +617,17 @@ export class BudgetEngine {
       }
     }
 
+    let hasManualOffset = false;
+    const offset = this.usageOffsets.get(scopeKey);
+    if (offset && offset.ts >= effectiveStart) {
+      const delta =
+        win.unit === 'tokens' ? offset.tokens : win.unit === 'requests' ? offset.requests : win.unit === 'usd' ? offset.usd : 0;
+      if (delta !== 0) {
+        used = Math.max(0, used + delta);
+        hasManualOffset = true;
+      }
+    }
+
     let reserved = 0;
     for (const r of this.activeReservations.values()) {
       if (!r.scopeKeys.includes(scopeKey)) continue;
@@ -477,7 +636,7 @@ export class BudgetEngine {
       else if (win.unit === 'usd') reserved += r.usd;
     }
 
-    return { used, reserved, resetAt };
+    return { used, reserved, resetAt, hasManualOffset };
   }
 }
 

@@ -920,6 +920,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
+      onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
       onSummary,
     });
 
@@ -1079,6 +1081,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
+      onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
       onSummary,
     });
 
@@ -1229,6 +1233,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
+      onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
     });
     if (!mw.request.stream) {
       const res = await collectResponsesJsonResponse(events, mw.request.model);
@@ -1880,6 +1886,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
+      onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
     });
     if (!isStream) {
       const res = await collectGeminiJsonResponse(events);
@@ -3457,6 +3465,32 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       });
     }
     return c.json({ snapshots: snaps });
+  });
+
+  app.post('/api/admin/connections/:id/usage-sync', async (c) => {
+    const conn = runtime.repos.getConnection(c.req.param('id'));
+    if (!conn) return c.json({ error: 'Not found' }, 404);
+    const schema = z.object({
+      usedTokens: z.number().min(0).max(1e12).optional(),
+      remainingTokens: z.number().min(0).max(1e12).optional(),
+      markExhausted: z.boolean().optional(),
+      reset: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid usage sync payload' }, 400);
+    const now = Date.now();
+    runtime.setConnectionUsageSync(conn.id, parsed.data, now);
+    const windows = runtime.budget.getScopeStatuses(`account:${conn.id}`, now);
+    const snapshots = runtime.repos.listQuotaSnapshots(conn.id);
+    runtime.eventBus.emit({
+      type: 'quota.update',
+      ts: now,
+      connectionId: conn.id,
+      providerId: conn.providerId,
+      utilization: Math.min(1, runtime.budget.getMaxUtilization(`account:${conn.id}`, now)),
+      isDraining: windows.some((w) => w.isDraining),
+    });
+    return c.json({ ok: true, windows, snapshots });
   });
 
   // OAuth start/poll (e.g. WorkBuddy)

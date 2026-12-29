@@ -11,7 +11,10 @@ import {
   RoutePlanner,
   extractProxyListFromCredential,
   type BudgetPolicy,
+  type ExhaustedEntry,
   type NotifierChannel,
+  type ProviderQuotaSnapshot,
+  type UsageOffsetEntry,
 } from '@omni/core';
 import {
   OmniDatabase,
@@ -203,16 +206,132 @@ export class OmniRuntime {
     return this.repos.getSetting<Record<string, number>>('budget_reset_floors') ?? {};
   }
 
+  getBudgetUsageOffsets(): Record<string, UsageOffsetEntry> {
+    return this.repos.getSetting<Record<string, UsageOffsetEntry>>('budget_usage_offsets') ?? {};
+  }
+
+  getBudgetExhaustedMap(): Record<string, ExhaustedEntry> {
+    return this.repos.getSetting<Record<string, ExhaustedEntry>>('budget_exhausted_until') ?? {};
+  }
+
+  markConnectionExhausted(connectionId: string, until: number, reason: string, now = Date.now()): void {
+    const scopeKey = `account:${connectionId}`;
+    const map = { ...this.getBudgetExhaustedMap() };
+    if (!Number.isFinite(until) || until <= now) {
+      delete map[scopeKey];
+      this.budget.clearExhausted(scopeKey);
+    } else {
+      map[scopeKey] = { until, reason };
+      this.budget.markExhaustedUntil(scopeKey, until, reason, now);
+    }
+    this.repos.setSetting('budget_exhausted_until', map);
+  }
+
+  recordRateLimitSnapshots(
+    connectionId: string,
+    providerId: string,
+    snapshots: ProviderQuotaSnapshot[],
+    now = Date.now()
+  ): void {
+    for (const s of snapshots) {
+      this.repos.upsertQuotaSnapshot({
+        connectionId,
+        windowKey: s.windowKey,
+        used: s.used,
+        limitVal: s.limitVal,
+        unit: s.unit,
+        resetAt: s.resetAt,
+        inferred: Boolean(s.inferred),
+        updatedAt: now,
+      });
+    }
+    const maxSnapUtil = snapshots.reduce((m, s) => (s.limitVal > 0 ? Math.max(m, s.used / s.limitVal) : m), 0);
+    this.eventBus.emit({
+      type: 'quota.update',
+      ts: now,
+      connectionId,
+      providerId,
+      utilization: Math.min(1, Math.max(this.budget.getMaxUtilization(`account:${connectionId}`, now), maxSnapUtil)),
+      isDraining: maxSnapUtil >= 0.85,
+    });
+  }
+
+  setConnectionUsageSync(
+    connectionId: string,
+    opts: { usedTokens?: number; remainingTokens?: number; markExhausted?: boolean; reset?: boolean },
+    now = Date.now()
+  ): void {
+    const scopeKey = `account:${connectionId}`;
+    const offsets = { ...this.getBudgetUsageOffsets() };
+    const exhausted = { ...this.getBudgetExhaustedMap() };
+
+    if (opts.reset) {
+      delete offsets[scopeKey];
+      delete exhausted[scopeKey];
+      this.budget.clearUsageOffset(scopeKey);
+      this.budget.clearExhausted(scopeKey);
+      const floors = { ...this.getBudgetResetFloors(), [scopeKey]: now };
+      this.repos.setSetting('budget_reset_floors', floors);
+      this.repos.setSetting('budget_usage_offsets', offsets);
+      this.repos.setSetting('budget_exhausted_until', exhausted);
+      this.budget.setResetFloors(floors);
+      return;
+    }
+
+    if (opts.markExhausted) {
+      const nextReset = this.budget.resolveNextResetAt(scopeKey, now) ?? now + 24 * 3600_000;
+      this.markConnectionExhausted(connectionId, nextReset, 'Manually marked exhausted until reset', now);
+      return;
+    }
+
+    // Clear any prior exhausted flag when user explicitly sets used/remaining
+    if (exhausted[scopeKey]) {
+      delete exhausted[scopeKey];
+      this.budget.clearExhausted(scopeKey);
+      this.repos.setSetting('budget_exhausted_until', exhausted);
+    }
+
+    // Compute baseline tracked usage without any prior manual offset
+    this.budget.clearUsageOffset(scopeKey);
+    const statuses = this.budget.getScopeStatuses(scopeKey, now);
+    const tokenWin = statuses.find((w) => w.unit === 'tokens' && w.kind !== 'concurrency');
+    const trackedUsed = tokenWin ? tokenWin.used : 0;
+
+    let targetUsed: number;
+    if (typeof opts.remainingTokens === 'number' && Number.isFinite(opts.remainingTokens) && tokenWin && tokenWin.limit > 0) {
+      targetUsed = Math.max(0, Math.round(tokenWin.limit - opts.remainingTokens));
+    } else {
+      targetUsed = Math.max(0, Math.round(opts.usedTokens ?? 0));
+    }
+
+    const delta = targetUsed - trackedUsed;
+    const entry: UsageOffsetEntry = { ts: now, tokens: delta, requests: 0, usd: 0 };
+    offsets[scopeKey] = entry;
+    this.budget.setUsageOffset(scopeKey, entry);
+    this.repos.setSetting('budget_usage_offsets', offsets);
+  }
+
   resetBudgetScope(budgetId: string, now = Date.now()): boolean {
     const b = this.repos.getBudget(budgetId);
     if (!b) return false;
     const floors = { ...this.getBudgetResetFloors() };
+    const offsets = { ...this.getBudgetUsageOffsets() };
+    const exhausted = { ...this.getBudgetExhaustedMap() };
     const expanded = this.expandBudgetScopeKeys(b);
     for (const sk of expanded) {
       floors[sk] = now;
+      delete offsets[sk];
+      delete exhausted[sk];
+      this.budget.clearUsageOffset(sk);
+      this.budget.clearExhausted(sk);
     }
-    floors[`${b.scopeKind}:${b.scopeId}`] = now;
+    const baseKey = `${b.scopeKind}:${b.scopeId}`;
+    floors[baseKey] = now;
+    delete offsets[baseKey];
+    delete exhausted[baseKey];
     this.repos.setSetting('budget_reset_floors', floors);
+    this.repos.setSetting('budget_usage_offsets', offsets);
+    this.repos.setSetting('budget_exhausted_until', exhausted);
     this.budget.setResetFloors(floors);
     return true;
   }
@@ -254,6 +373,8 @@ export class OmniRuntime {
     }
     this.budget.seedUsage(seedItems);
     this.budget.setResetFloors(this.getBudgetResetFloors());
+    this.budget.setUsageOffsets(this.getBudgetUsageOffsets());
+    this.budget.setExhaustedMap(this.getBudgetExhaustedMap());
   }
 
   syncBudgetsFromDb(): void {

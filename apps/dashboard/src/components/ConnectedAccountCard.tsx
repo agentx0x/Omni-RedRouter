@@ -1,9 +1,40 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Globe, Loader2, Pause, Play, RefreshCw, Trash2 } from 'lucide-react';
+import { Check, Gauge, Globe, Loader2, Pause, Play, RefreshCw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch, type OverviewData } from '../lib/api';
 
 type ConnectionItem = OverviewData['connections'][number];
+
+function formatCompactCount(val: number, unit: string): string {
+  if (unit === 'usd') return `$${val.toFixed(val < 1 ? 4 : 2)}`;
+  if (unit === 'cny') return `¥${val.toFixed(2)}`;
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(val % 1_000_000 === 0 ? 1 : 2)}M`;
+  if (val >= 1_000) return `${(val / 1_000).toFixed(val >= 100_000 ? 0 : 1)}k`;
+  return String(Math.round(val));
+}
+
+function formatResetShort(resetAt: number | null): string | null {
+  if (!resetAt) return null;
+  const diffMs = resetAt - Date.now();
+  if (diffMs <= 0) return 'resets soon';
+  const mins = Math.round(diffMs / 60_000);
+  if (mins < 60) return `resets ${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `resets ${hrs}h ${remMins}m` : `resets ${hrs}h`;
+  return `resets ${Math.round(hrs / 24)}d`;
+}
+
+function parseTokenShorthand(raw: string): number | null {
+  const cleaned = raw.trim().toLowerCase().replace(/[,_\s]/g, '');
+  if (!cleaned) return null;
+  const match = /^(\d+(?:\.\d+)?)(k|m|b)?$/.exec(cleaned);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num < 0) return null;
+  const mult = match[2] === 'b' ? 1e9 : match[2] === 'm' ? 1e6 : match[2] === 'k' ? 1e3 : 1;
+  return Math.round(num * mult);
+}
 
 type TestState =
   | { phase: 'idle' }
@@ -44,6 +75,10 @@ export function ConnectedAccountCard({
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyInput, setProxyInput] = useState('');
   const [proxyBusy, setProxyBusy] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [usageMode, setUsageMode] = useState<'used' | 'remaining'>('used');
+  const [usageInput, setUsageInput] = useState('');
+  const [usageBusy, setUsageBusy] = useState(false);
   const [togglingEnabled, setTogglingEnabled] = useState(false);
   const [syncingQuota, setSyncingQuota] = useState(false);
   const [editingPriority, setEditingPriority] = useState(false);
@@ -233,6 +268,77 @@ export function ConnectedAccountCard({
     }
   };
 
+  const handleSaveUsage = async () => {
+    const parsed = parseTokenShorthand(usageInput);
+    if (parsed === null) {
+      toast.error('Enter a valid number (e.g. 1200000, 1.2m, or 300k)');
+      return;
+    }
+    setUsageBusy(true);
+    try {
+      await apiFetch(`/api/admin/connections/${connection.id}/usage-sync`, {
+        method: 'POST',
+        body: JSON.stringify(usageMode === 'used' ? { usedTokens: parsed } : { remainingTokens: parsed }),
+      });
+      toast.success(
+        usageMode === 'used'
+          ? `Set ${connection.label} usage to ${formatCompactCount(parsed, 'tokens')}`
+          : `Set ${connection.label} remaining to ${formatCompactCount(parsed, 'tokens')}`
+      );
+      setUsageInput('');
+      setUsageOpen(false);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to sync usage');
+    } finally {
+      setUsageBusy(false);
+    }
+  };
+
+  const handleMarkExhausted = async () => {
+    setUsageBusy(true);
+    try {
+      await apiFetch(`/api/admin/connections/${connection.id}/usage-sync`, {
+        method: 'POST',
+        body: JSON.stringify({ markExhausted: true }),
+      });
+      toast.success(`Marked ${connection.label} exhausted until reset`);
+      setUsageOpen(false);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to mark exhausted');
+    } finally {
+      setUsageBusy(false);
+    }
+  };
+
+  const handleResetUsage = async () => {
+    setUsageBusy(true);
+    try {
+      await apiFetch(`/api/admin/connections/${connection.id}/usage-sync`, {
+        method: 'POST',
+        body: JSON.stringify({ reset: true }),
+      });
+      toast.success(`Reset usage window for ${connection.label}`);
+      setUsageInput('');
+      setUsageOpen(false);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to reset usage');
+    } finally {
+      setUsageBusy(false);
+    }
+  };
+
+  const primaryWindow =
+    connection.windows.find((w) => w.kind !== 'concurrency' && w.unit === 'tokens') ??
+    connection.windows.find((w) => w.kind !== 'concurrency') ??
+    null;
+  const snapshots = connection.snapshots ?? [];
+  const headerTokenSnap = snapshots.find((s) => s.windowKey === 'header-tokens');
+  const balanceSnap = snapshots.find((s) => s.windowKey.endsWith('-balance'));
+  const quotaSnap = snapshots.find((s) => !s.windowKey.endsWith('-balance') && s.limitVal > 0);
+
   const isPaused = !connection.enabled;
   const adoptedHealth: AdoptedHealth = lastOutcome ?? deriveConnectionHealth(connection);
 
@@ -376,7 +482,26 @@ export function ConnectedAccountCard({
           </button>
           <button
             type="button"
-            onClick={() => setProxyOpen((v) => !v)}
+            onClick={() => {
+              setUsageOpen((v) => !v);
+              setProxyOpen(false);
+            }}
+            title="Set current usage or mark exhausted"
+            aria-label="Set current usage or mark exhausted"
+            className={`rounded p-1.5 transition-colors ${
+              usageOpen || primaryWindow?.isCapped
+                ? 'text-amber-300 hover:text-amber-200'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Gauge className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setProxyOpen((v) => !v);
+              setUsageOpen(false);
+            }}
             title={connection.proxyMasked ? `Proxy: ${connection.proxyMasked}` : 'Configure outbound proxy'}
             aria-label="Configure outbound proxy"
             className={`rounded p-1.5 transition-colors ${
@@ -425,6 +550,174 @@ export function ConnectedAccountCard({
           )}
         </div>
       </div>
+
+      {/* Inline Quota / Balance Strip */}
+      {(primaryWindow || headerTokenSnap || balanceSnap || quotaSnap) && (
+        <div className="mt-2.5 space-y-1.5 border-t border-zinc-800/70 pt-2">
+          {primaryWindow && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums">
+                <span className="truncate text-zinc-300">
+                  {primaryWindow.isCapped && primaryWindow.exhaustedReason ? (
+                    <span className="text-orange-300">Exhausted</span>
+                  ) : (
+                    <>
+                      <span>{formatCompactCount(primaryWindow.used, primaryWindow.unit)}</span>
+                      <span className="text-zinc-500"> / {formatCompactCount(primaryWindow.limit, primaryWindow.unit)}</span>
+                    </>
+                  )}
+                  {primaryWindow.manualOffset && (
+                    <span className="ml-1.5 rounded bg-zinc-800 px-1 py-0.5 text-[9.5px] text-zinc-400">synced</span>
+                  )}
+                </span>
+                <span className="shrink-0 text-zinc-400">
+                  {primaryWindow.isCapped
+                    ? formatResetShort(primaryWindow.resetAt) ?? 'capped'
+                    : `${formatCompactCount(Math.max(0, primaryWindow.limit - primaryWindow.used), primaryWindow.unit)} left`}
+                  {!primaryWindow.isCapped && formatResetShort(primaryWindow.resetAt)
+                    ? ` · ${formatResetShort(primaryWindow.resetAt)}`
+                    : ''}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800/90">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    primaryWindow.isCapped || primaryWindow.utilization >= 0.95
+                      ? 'bg-red-500'
+                      : primaryWindow.utilization >= 0.75
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500/85'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, primaryWindow.utilization * 100))}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {!primaryWindow && quotaSnap && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums">
+                <span className="truncate text-zinc-300">
+                  <span>{formatCompactCount(quotaSnap.used, quotaSnap.unit)}</span>
+                  <span className="text-zinc-500"> / {formatCompactCount(quotaSnap.limitVal, quotaSnap.unit)}</span>
+                  <span className="ml-1.5 rounded bg-zinc-800 px-1 py-0.5 text-[9.5px] text-zinc-400">
+                    {quotaSnap.windowKey.startsWith('header-') ? 'header' : 'live'}
+                  </span>
+                </span>
+                <span className="shrink-0 text-zinc-400">
+                  {formatCompactCount(Math.max(0, quotaSnap.limitVal - quotaSnap.used), quotaSnap.unit)} left
+                  {formatResetShort(quotaSnap.resetAt) ? ` · ${formatResetShort(quotaSnap.resetAt)}` : ''}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800/90">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    quotaSnap.used / quotaSnap.limitVal >= 0.95
+                      ? 'bg-red-500'
+                      : quotaSnap.used / quotaSnap.limitVal >= 0.75
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500/85'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, (quotaSnap.used / quotaSnap.limitVal) * 100))}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {primaryWindow && headerTokenSnap && headerTokenSnap.limitVal > 0 && (
+            <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-400 tabular-nums">
+              <span>
+                Header limit: {formatCompactCount(Math.max(0, headerTokenSnap.limitVal - headerTokenSnap.used), 'tokens')}{' '}
+                / {formatCompactCount(headerTokenSnap.limitVal, 'tokens')} left
+              </span>
+              {formatResetShort(headerTokenSnap.resetAt) && <span>{formatResetShort(headerTokenSnap.resetAt)}</span>}
+            </div>
+          )}
+
+          {balanceSnap && (
+            <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-zinc-300 tabular-nums">
+              <span className="text-zinc-400">Balance</span>
+              <span className="text-emerald-300">{formatCompactCount(balanceSnap.limitVal, balanceSnap.unit)}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Inline Manual Usage Sync Panel */}
+      {usageOpen && (
+        <div className="mt-3 space-y-2.5 border-t border-zinc-800/80 pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-zinc-300">Sync external usage</span>
+            <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[10.5px]">
+              <button
+                type="button"
+                onClick={() => setUsageMode('used')}
+                className={`rounded px-2 py-0.5 transition-colors ${
+                  usageMode === 'used' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Used
+              </button>
+              <button
+                type="button"
+                onClick={() => setUsageMode('remaining')}
+                className={`rounded px-2 py-0.5 transition-colors ${
+                  usageMode === 'remaining' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Remaining
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={usageInput}
+              onChange={(e) => setUsageInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleSaveUsage();
+              }}
+              placeholder={usageMode === 'used' ? 'e.g. 1.2m or 1200000' : 'e.g. 300k or 300000'}
+              className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 outline-none focus:border-red-500/70"
+            />
+            <button
+              type="button"
+              disabled={usageBusy || !usageInput.trim()}
+              onClick={() => void handleSaveUsage()}
+              className="rounded bg-red-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-45"
+            >
+              Save
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={usageBusy}
+                onClick={() => void handleMarkExhausted()}
+                className="rounded border border-orange-500/40 bg-orange-500/10 px-2 py-1 text-orange-300 hover:bg-orange-500/20 disabled:opacity-45"
+              >
+                Mark exhausted
+              </button>
+              <button
+                type="button"
+                disabled={usageBusy}
+                onClick={() => void handleResetUsage()}
+                className="rounded border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200 disabled:opacity-45"
+              >
+                Reset
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUsageOpen(false)}
+              className="px-2 py-1 text-zinc-400 hover:text-zinc-200"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
 
       {proxyOpen && (
         <div className="mt-3 space-y-2 border-t border-zinc-800/80 pt-3">
