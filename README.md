@@ -3,14 +3,14 @@
 # ◉ Omni-RedRouter
 
 **Lightweight, self-hosted, modular multi-account AI gateway & smart router.**  
-*Hard token limits · Zero-drop failover · 100+ providers (WorkBuddy, Inferway, Claude, OpenAI, GLM, local LLMs) · Live animated Command Center.*
+*Zero-bypass security & 2FA · Built-in Cloudflare & Tailscale tunnels · Multimodal (Chat/Vision, Embeddings, Images, Audio TTS/STT) · Per-account SOCKS5/HTTP proxy pools · Hard token limits · 107+ providers.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-ef4444.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-10b981.svg)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3b82f6.svg)](https://www.typescriptlang.org)
 [![Docker](https://img.shields.io/badge/Docker-Alpine%20~110MB-06b6d4.svg)](./Dockerfile)
 
-[Interface Previews](#-live-interface-previews) • [Quick Start (Win / Mac / Linux)](#-installation--quick-start) • [How to Use](#-how-to-use-step-by-step) • [Custom Providers](#-add-your-own-provider-module) • [Docker / VPS](#-docker--lightweight-vps-deployment)
+[Interface Previews](#-live-interface-previews) • [Quick Start](#-installation--quick-start) • [Security & Tunnels](#-security--safe-remote-access) • [Developer CLI](#-developer-cli-omni) • [Custom Providers](#-add-your-own-provider-module) • [Docker / VPS](#-docker--lightweight-vps-deployment)
 
 </div>
 
@@ -19,35 +19,49 @@
 ## 📸 Live Interface Previews
 
 ### One-Glance Command Center (Dark Mode)
-See live token usage, estimated savings, TTFT/success rate, **Traffic River** live routing flow, and **Account Quota Rings** in one view.
+See live token usage, estimated savings, TTFT/success rate, **Traffic River** live routing flow, and **Account Quota Rings** with projected exhaustion countdowns & learned 429 inference.
 
 <p align="center">
   <img src="./docs/screenshots/overview-dark.png" alt="Omni-RedRouter Overview Dark Mode" width="100%" />
 </p>
 
-### Visual Fallback Pipeline (`Routes & Combos`)
-Build multi-tier backup playlists (`WorkBuddy → Inferway → GLM`) with animated fiber-optic conduits, live **Preview Failover**, and zero-cost **Dry-Run Simulation**.
+### Security Center, TOTP 2FA & Built-In Safe Tunnels (`Settings & Ops`)
+Launch **Cloudflare Quick/Named Tunnels** or **Tailscale Serve/Funnel** in one click with automatic **Split-Plane Isolation** (API keys enforced, Admin Dashboard blocked over public tunnels by default), pure-Node **TOTP 2FA**, revocable sessions, live **Security Audit Log**, **1-Click Safe Self-Updater**, and **Portable Encrypted Account/System Export & Import**.
 
 <p align="center">
-  <img src="./docs/screenshots/routes-combos.png" alt="Omni-RedRouter Routes and Combos Pipeline" width="100%" />
+  <img src="./docs/screenshots/settings-security-tunnels.png" alt="Omni-RedRouter Security Center and Safe Tunnels" width="100%" />
 </p>
 
-### Modular Provider & Plugin Store (`100+ Built-in`)
-Includes **WorkBuddy / CodeBuddy** (Intl + CN) and **Inferway AI** (dual OpenAI + Anthropic passthrough) out of the box, plus procedural animated emblems, direct provider website links, tier filters, live inline gradient account health testing (`Test All`), and hot-loaded custom YAML/TS plugins.
+### Multimodal Playground Studio (`Playground`)
+Test **Chat & Vision** (image attachments across OpenAI, Anthropic, Responses, and Gemini), **Image Generations** (`/v1/images/generations`), **Embeddings & Cosine Similarity** (`/v1/embeddings`), and **Audio TTS & STT** (`/v1/audio/speech` & `/v1/audio/transcriptions`), plus zero-token Pre-Flight Route Checks, Raw Wire, and cURL inspection.
+
+<p align="center">
+  <img src="./docs/screenshots/playground-multimodal.png" alt="Omni-RedRouter Multimodal Playground Studio" width="100%" />
+</p>
+
+### Modular Provider & Plugin Store (`107+ Built-In` + Per-Account Proxy Pools)
+Includes **WorkBuddy / CodeBuddy** (Intl + CN) and **Inferway AI** out of the box, procedural animated emblems, live inline gradient account health testing (`Test All`), **per-account encrypted HTTP/HTTPS/SOCKS5 outbound proxy pools**, quick Import/Export, and hot-loaded custom YAML/TS plugins.
 
 <p align="center">
   <img src="./docs/screenshots/providers-store.png" alt="Omni-RedRouter Providers and Plugins Store" width="100%" />
 </p>
 
-### Custom Endpoints, API Surfaces & Virtual Keys (`Endpoints & Keys`)
-Create dedicated **OpenAI**, **Anthropic**, or **Dual** endpoints with per-endpoint token savers, scoped virtual API keys, and copy-ready setup snippets for Claude Code, Cursor, Codex, WorkBuddy, and cURL.
+### Visual Fallback Pipeline (`Routes & Combos`)
+Build multi-tier backup playlists (`WorkBuddy → Inferway → OpenAI`) with animated fiber-optic conduits, live **Preview Failover**, and zero-cost **Dry-Run Simulation**.
+
+<p align="center">
+  <img src="./docs/screenshots/routes-combos.png" alt="Omni-RedRouter Routes and Combos Pipeline" width="100%" />
+</p>
+
+### Custom Endpoints, Virtual Keys & Tunnel HTTPS Snippets (`Endpoints & Keys`)
+Create dedicated **OpenAI**, **Anthropic**, **Responses**, **Gemini**, or **Dual** endpoints with scoped virtual API keys, per-endpoint token savers, and copy-ready snippets that switch cleanly between **Local** and **Tunnel HTTPS** URLs.
 
 <p align="center">
   <img src="./docs/screenshots/endpoints-keys.png" alt="Omni-RedRouter Endpoints and Keys Studio" width="100%" />
 </p>
 
 ### Hard Token Limits & Auto-Failover Studio (`Token Limits`)
-Pick providers by name & emblem, select **specific model(s)** or **All Models**, and apply caps per **Each Account** (automatic failover across accounts, strict HTTP `429` hard stop once all accounts finish), **One Account**, **Shared Pool**, **API Key**, **Endpoint**, or **Global**. Includes quick presets, multi-window stacking (daily/weekly/monthly UTC, rolling 5h/1h, RPM, USD, concurrency), restart-safe SQLite counters, live **Auto-Failover Pool Order** strips, pause/reset controls, built-in provider default overrides, and a **Global Emergency Freeze** kill-switch.
+Apply caps per **Each Account** (automatic failover across accounts, strict HTTP `429` hard stop once all accounts finish), **One Account**, **Shared Pool**, **API Key**, **Endpoint**, or **Global** with restart-safe SQLite hydration, live **Auto-Failover Pool Order** strips, manual resets, and a **Global Emergency Freeze** (`503`) kill-switch.
 
 <p align="center">
   <img src="./docs/screenshots/token-limits.png" alt="Omni-RedRouter Token Limits Studio" width="100%" />
@@ -66,14 +80,15 @@ Switch smoothly between **Light**, **Dark**, and **System** right from the top-r
 
 | Feature | What It Does |
 | --- | --- |
-| **🛡️ Hard Token Limits & Auto-Failover Guards** | Atomically reserves estimated tokens **before** dispatch and clamps `max_tokens` to remaining headroom so configured limits are **never crossed**. Supports per-account×model caps (`Each Account` auto-failover pools, `One Account`, `Shared Pool`, `API Key`, `Endpoint`, `Global`), auto-fails over to backup accounts when one finishes and hard-stops with HTTP `429` once every account exhausts, hydrates counters from SQLite across restarts, supports non-blocking Soft Warn draining, manual window resets, multi-window stacking (rate, rolling 5h/1h, calendar daily/weekly/monthly UTC, USD, concurrency), and a **Global Emergency Freeze** (`503`). |
-| **⚡ Seamless Multi-Account Failover (L0/L1/L2)** | Skips near-exhausted accounts (L0), retries transparently before the first byte (L1), and **continues interrupted streams mid-response on the next healthy account (L2)** with atomic tool-call buffering so your coding task never breaks. |
-| **🧩 3-Level Modular Provider SDK** | Add new providers with **10 lines of YAML** (Level 1), extend a base adapter (Level 2), or write a full TypeScript module (Level 3). Drop into `plugins/` and it hot-loads with an auto-generated dashboard form — zero restart needed. |
-| **🔌 107 Built-In Providers** | Ships natively with **WorkBuddy / CodeBuddy** (`intl`/`cn`, `11140`/`11128` handling, billing quota sync), **Inferway AI** (dual OpenAI/Anthropic passthrough, `1.5M/day UTC` guard, `15`-concurrency cap), OpenAI, Anthropic, Gemini, Vertex, GLM, MiniMax, Kimi, Kiro, OpenCode Free, DeepSeek, Groq, OpenRouter, Ollama Local, and self-hosted vLLM/llama.cpp — all with procedural emblems, direct website links, and live inline account health testing (`Test All`). |
-| **🌐 Universal API Surfaces** | Single local gateway serving **OpenAI Chat** (`/v1/chat/completions`), **Anthropic Messages** (`/v1/messages`, `count_tokens`), **OpenAI Responses** (`/v1/responses`), **Google Gemini** (`/v1beta/models/*`), plus custom per-endpoint URLs (`/e/{slug}/v1/...`) with per-endpoint surface toggles (`OpenAI`, `Anthropic`, `Dual`). |
-| **🗜️ Built-In Token Savers** | Lossless **RTK** tool-output compressor (strips ANSI noise & collapses duplicate logs), **Caveman** terse-output presets, **Ponytail** minimal-code presets, optional **Headroom** `/v1/compress` hook, and an LRU **Response Cache**. |
-| **🪶 Ultra-Lightweight Footprint** | Built on **Hono + Node.js 22+ built-in `node:sqlite`** (WAL mode, zero C++ build tools, zero Chromium in core). Runs in **~85–120 MB RAM** on a laptop, Raspberry Pi, or a \$4–\$6/mo VPS. |
-| **🔭 Observability & Ops** | Live SSE request stream with Attempt Waterfall inspector, **Translator IR Workbench**, **Streaming Playground**, Prometheus `/metrics`, built-in **MCP Server Bridge** (`POST /mcp`), Discord/Telegram/HTTP webhook alerts, and AES-256-GCM encrypted credentials & backups. |
+| **🔐 Zero-Bypass Security, RBAC & 2FA** | Default-deny auth + RBAC (`Admin` / `Operator` / `Viewer`) across all `/api/admin/*`, `/mcp`, `/metrics`, and proxy routes; HKDF-separated revocable SQLite sessions; pure-Node RFC 6238 **TOTP 2FA**; brute-force & key-flood lockouts with Discord/Telegram alerts; DNS-rebinding `Host` guard; strict CORS/CSRF; DNS-resolving **SSRF blocklist**; and persistent **Security Audit Log**. See [`docs/SECURITY.md`](./docs/SECURITY.md). |
+| **🌍 Built-In Safe Tunnels (Cloudflare + Tailscale)** | Access your local or VPS gateway from anywhere over HTTPS with zero open firewall ports via **Cloudflare Quick/Named Tunnels** (`cloudflared`) or **Tailscale Serve/Funnel** (`tailscale`). **Split-Plane Isolation** automatically enforces API keys and blocks the Admin Dashboard over public tunnels by default. |
+| **🎨 Full Multimodal API Surfaces** | Unified hub-and-spoke gateway serving **OpenAI Chat & Vision** (`/v1/chat/completions`), **Anthropic Messages** (`/v1/messages`, `count_tokens`), **OpenAI Responses** (`/v1/responses`), **Google Gemini** (`/v1beta/models/*` & `/e/{slug}/v1beta/models/*`), **Embeddings** (`/v1/embeddings`), **Image Generations** (`/v1/images/generations`), **Audio TTS** (`/v1/audio/speech`), and **Audio STT** (`/v1/audio/transcriptions`, 25 MB multipart). |
+| **🔀 Per-Account Outbound Proxy Pools** | Route each connected account through its own **HTTP, HTTPS, SOCKS5, or SOCKS5h** proxy (or multi-line round-robin pool) using pure Node 22+ RFC 1928/1929 sockets — zero native addons, AES-256-GCM encrypted at rest, masked in UI/logs, with inline connectivity testing. |
+| **🛡️ Hard Token Limits & Smarter Quotas** | Atomically reserves estimated tokens before dispatch and clamps `max_tokens` to remaining headroom. Supports `Each Account` auto-failover pools, strict HTTP `429` hard stops, SQLite startup hydration, **learned 429 quota inference (`inferred-5h`)**, projected exhaustion countdowns, manual resets, and **Global Emergency Freeze** (`503`). |
+| **⚡ Seamless Multi-Account Failover (L0/L1/L2)** | Skips near-exhausted accounts (L0), retries transparently before the first byte (L1), and **continues interrupted streams mid-response on the next healthy account (L2)** with atomic tool-call buffering. |
+| **🧩 107+ Providers & 3-Level Modular SDK** | Ships with **WorkBuddy / CodeBuddy** (Intl + CN, OAuth polling, quota sync, `11140`/`11128` handling), **Inferway AI** (dual OpenAI/Anthropic passthrough, `1.5M/day UTC` guard), OpenAI, Anthropic, Gemini, DeepSeek, Groq, GLM, OpenRouter, Ollama, and vLLM. Add new providers in **10 lines of YAML** — hot-loaded with zero restart. |
+| **🗜️ Token Savers, Self-Updater & Portability** | Lossless **RTK** tool compressor, **Caveman/Ponytail** presets, LRU Response Cache, **1-Click Safe Self-Updater** with atomic SQLite `VACUUM INTO` backups & auto-rollback, and **scrypt + AES-256-GCM Portable Export/Import** (`omni-p1:...`) across machines. |
+| **🪶 Ultra-Lightweight Footprint** | Built on **Hono + Node.js 22+ native `node:sqlite`** (WAL mode, zero C++ build tools, zero Chromium). Runs in **~85–120 MB RAM** on Windows, macOS, Linux, Raspberry Pi, or a \$4–\$6/mo VPS. |
 
 ---
 
@@ -87,169 +102,79 @@ Switch smoothly between **Light**, **Dark**, and **System** right from the top-r
 ### 🪟 Windows (PowerShell)
 
 ```powershell
-# 1. Clone the repository
 git clone https://github.com/agentx0x/Omni-RedRouter.git
 cd Omni-RedRouter
-
-# 2. Install pnpm if you don't have it yet
-npm install -g pnpm
-
-# 3. Install dependencies & build the dashboard
 pnpm install
 pnpm --filter @omni/dashboard build
-
-# 4. Start Omni-RedRouter
 pnpm start
 ```
 
-Open **`http://localhost:20128`** in your browser.
-
----
-
-### 🍎 macOS (Terminal)
+### 🍎 macOS / 🐧 Linux
 
 ```bash
-# 1. Install Node.js 22+ if needed (via Homebrew)
-brew install node@22 pnpm
-
-# 2. Clone the repository
 git clone https://github.com/agentx0x/Omni-RedRouter.git
 cd Omni-RedRouter
-
-# 3. Install dependencies & build the dashboard
 pnpm install
 pnpm --filter @omni/dashboard build
-
-# 4. Start Omni-RedRouter
 pnpm start
 ```
 
-Open **`http://localhost:20128`** in your browser.
+Open **`http://127.0.0.1:20128`** in your browser. On first run, the **Admin Setup Wizard** will prompt you to create your primary Admin account (headless/remote installs also print a one-time `Setup Token` in the console).
+
+> **Development mode (hot-reloading UI):** Run `pnpm dev` in one terminal and `pnpm dev:ui` in a second terminal (`http://localhost:5173` proxies to port `20128`).
 
 ---
 
-### 🐧 Linux (Ubuntu / Debian / Arch / VPS)
+## 🔐 Security & Safe Remote Access
 
-```bash
-# 1. Ensure Node.js 22+ is installed (example for Ubuntu/Debian via NodeSource)
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt-get install -y nodejs git
-sudo npm install -g pnpm
+Omni-RedRouter enforces a **Zero-Bypass, Split-Plane** architecture out of the box (full details in [`docs/SECURITY.md`](./docs/SECURITY.md)):
 
-# 2. Clone the repository
-git clone https://github.com/agentx0x/Omni-RedRouter.git
-cd Omni-RedRouter
-
-# 3. Install dependencies & build the dashboard
-pnpm install
-pnpm --filter @omni/dashboard build
-
-# 4. Start Omni-RedRouter (bind to 0.0.0.0 on a VPS and require API keys)
-HOSTNAME=0.0.0.0 PORT=20128 REQUIRE_API_KEY=true pnpm start
-```
-
-> **Development mode (with hot-reloading UI):** Run `pnpm dev` in one terminal and `pnpm dev:ui` in a second terminal (UI opens at `http://localhost:5173` proxying to port `20128`).
+- **Public API Plane (`/v1/*`, `/e/*`, `/v1beta/*`):** Always requires a valid scoped `omni_sk_*` Virtual API Key over any tunnel or non-loopback host, with optional per-key **scopes**, **IP/CIDR allowlists**, and **allowed models**.
+- **Private Admin Plane (`/api/admin/*`, `/`, `/mcp`, `/metrics`):** Blocked (`403`) on public tunnels by default—manage your Dashboard locally or over **Tailscale Serve** (private Tailnet). If you opt in to public remote Admin, **TOTP 2FA** is enforced by default.
+- **Built-in Safe Tunnels (Settings & Ops → Remote access & safe tunnels):**
+  - **Cloudflare Quick Tunnel:** 1-click instant `https://*.trycloudflare.com` URL (requires `cloudflared`).
+  - **Cloudflare Named Tunnel:** Permanent custom domain (`api.yourdomain.com`) with Cloudflare WAF/DDoS protection; tunnel token is stored AES-256-GCM encrypted and injected via `TUNNEL_TOKEN` env var.
+  - **Tailscale Serve (Private):** Exposes `https://<node>.ts.net` exclusively inside your private Tailnet—invisible to the public internet.
+  - **Tailscale Funnel (Public):** Exposes `https://<node>.ts.net` publicly with automatic Split-Plane Admin lock.
 
 ---
 
-## 📖 How to Use (Step-by-Step)
+## 💻 Developer CLI (`omni`)
 
-### Step 1: Connect Your Provider Accounts
-1. Open **`http://localhost:20128`** → click **Providers & Plugins** in the sidebar.
-2. Click **`+ Connect`** on **WorkBuddy / CodeBuddy**, **Inferway AI**, or any of the 100+ providers.
-3. Enter your API key or token (all secrets are encrypted with **AES-256-GCM** in SQLite).
-4. Add **multiple accounts** for the same provider if you want automatic load-balancing and quota pooling.
-5. Click **Test** on any connected account to verify connectivity and latency.
-
-### Step 2: Create a Fallback Combo ("Backup Playlist")
-1. Go to **Routes & Combos**.
-2. Name your combo (e.g., `coding-max`) and choose a multi-account strategy (`Priority`, `Quota-Aware`, `Fill-First`, `Round-Robin`, or `Latency-Aware`).
-3. Use the **Add a Backup Tier** picker to stack your models:
-   - **Tier 1:** `workbuddy/glm-5`
-   - **Tier 2:** `inferway/qwen4-35b-a3b-uncensored`
-   - **Tier 3:** `opencode/opencode-free-auto`
-4. Click **Save Combo**, then click **Simulate** (free dry-run) to verify which account will answer right now.
-
-### Step 3: Set Hard Token Limits & Per-Model Failover Guards
-1. Go to **Token Limits**.
-2. Pick a **Provider** (shown with its emblem and connected account count), or switch tabs to cap an **API Key**, **Endpoint**, or **Global** ceiling.
-3. Choose an **Account Scope**:
-   - **Each Account** *(default)* — applies the cap independently to every connected account so Account #1 automatically fails over to Account #2 when capped, and traffic stops cleanly with HTTP `429` once every account finishes.
-   - **One Account** — targets a single connected account by friendly label.
-   - **Shared Pool** — enforces one combined ceiling across all accounts.
-4. Select **All Models** or pick **Specific Model(s)** from the provider catalog (or type any custom model ID), then click a **Quick Preset** or expand **Advanced Controls** for Hard vs Soft mode, pre-drain %, UTC reset time, and stacked multi-window limits.
-5. Monitor live utilization and the **Auto-Failover Pool Order** strip (`ACTIVE → STANDBY → CAPPED`), pause/edit/reset any window counter on demand, override built-in provider defaults, or toggle **Emergency Freeze** to halt all traffic immediately (`503`).
-
-### Step 4: Create a Custom Endpoint & API Key
-1. Go to **Endpoints & Keys**.
-2. Create an endpoint (e.g., slug `coding` → `http://localhost:20128/e/coding/v1`, default model `combo/coding-max`).
-3. Click **Generate Key** to mint a scoped `omni_sk_...` key (shown once, stored hashed).
-4. Click **Snippets** to copy ready-made config for your tools.
-
-### Step 5: Point Your Coding Tools at Omni-RedRouter
-
-<details>
-<summary><b>Claude Code</b></summary>
+Run any CLI command via `npx tsx apps/cli/src/index.ts <command>` (or global `omni` when linked):
 
 ```bash
-export ANTHROPIC_BASE_URL="http://localhost:20128"
-export ANTHROPIC_AUTH_TOKEN="omni_sk_YOUR_KEY"
-export ANTHROPIC_MODEL="combo/coding-max"
-claude
+# One-click .bak-backed client setup (automatically backs up existing config)
+npx tsx apps/cli/src/index.ts configure claude-code --key omni_sk_YOUR_KEY --model combo/coding-max
+npx tsx apps/cli/src/index.ts configure codex --tunnel --key omni_sk_YOUR_KEY --model combo/coding-max
+npx tsx apps/cli/src/index.ts configure workbuddy --key omni_sk_YOUR_KEY
+npx tsx apps/cli/src/index.ts configure cursor --dry-run
+
+# Safe tunnel control
+npx tsx apps/cli/src/index.ts tunnel status --key omni_sk_ADMIN_KEY
+npx tsx apps/cli/src/index.ts tunnel start cloudflare-quick --key omni_sk_ADMIN_KEY
+npx tsx apps/cli/src/index.ts tunnel start tailscale-serve --key omni_sk_ADMIN_KEY
+npx tsx apps/cli/src/index.ts tunnel stop --key omni_sk_ADMIN_KEY
+
+# Portable encrypted backup & restore
+npx tsx apps/cli/src/index.ts export --scope full --passphrase "strong-pass" --out omni-backup.enc --key omni_sk_ADMIN_KEY
+npx tsx apps/cli/src/index.ts import ./omni-backup.enc --mode skip --passphrase "strong-pass" --key omni_sk_ADMIN_KEY
+
+# Check or apply 1-click safe updates & check health
+npx tsx apps/cli/src/index.ts update --check --key omni_sk_ADMIN_KEY
+npx tsx apps/cli/src/index.ts health
 ```
-</details>
-
-<details>
-<summary><b>Cursor / Cline / Roo Code / Continue</b></summary>
-
-- **Base URL:** `http://localhost:20128/v1` (or `http://localhost:20128/e/coding/v1`)
-- **API Key:** `omni_sk_YOUR_KEY`
-- **Model:** `combo/coding-max` (or `auto` for Smart Auto-Routing)
-</details>
-
-<details>
-<summary><b>Codex CLI</b></summary>
-
-```bash
-export OPENAI_BASE_URL="http://localhost:20128/v1"
-export OPENAI_API_KEY="omni_sk_YOUR_KEY"
-codex --model combo/coding-max
-```
-</details>
-
-<details>
-<summary><b>WorkBuddy Desktop (<code>~/.workbuddy/models.json</code>)</b></summary>
-
-```json
-{
-  "models": [
-    {
-      "name": "Omni-RedRouter (combo/coding-max)",
-      "model": "combo/coding-max",
-      "apiBase": "http://localhost:20128/v1/chat/completions",
-      "apiKey": "omni_sk_YOUR_KEY",
-      "provider": "openai"
-    }
-  ]
-}
-```
-</details>
 
 ---
 
 ## 🧩 Add Your Own Provider Module
-
-Whenever you get access to a new AI provider, you don't need to edit core code:
 
 ### Option A: From the Dashboard (10 Seconds)
 Go to **Providers & Plugins** → click **`+ Add Custom YAML Provider`**, paste a YAML manifest, and click **Validate & Hot-Load**.
 
 ### Option B: Drop a YAML File into `plugins/` (or use the CLI)
 ```bash
-# Scaffold a new provider plugin
 npx tsx apps/cli/src/index.ts create provider acme
-
-# Run the built-in SDK conformance test suite against it
 npx tsx apps/cli/src/index.ts test provider ./plugins/acme.provider.yaml
 ```
 
@@ -263,7 +188,7 @@ baseUrl: https://api.acme.example/v1
 tier: cheap
 category: apikey
 color: "#38bdf8"
-capabilities: [chat, stream, tools]
+capabilities: [chat, stream, tools, embeddings, images]
 models:
   - id: acme-large
     contextWindow: 128000
@@ -281,22 +206,30 @@ Save the file — Omni-RedRouter watches `plugins/` and hot-loads it automatical
 Designed for tiny **\$4–\$6/mo VPS** instances (1 vCPU / 512 MB–1 GB RAM):
 
 ```bash
+# Hardened single-node container (loopback-only bind, read-only rootfs, cap_drop: ALL, 384MB RAM cap)
 docker compose up -d --build
+
+# Or start with the built-in Cloudflare Named Tunnel sidecar
+CLOUDFLARE_TUNNEL_TOKEN="eyJ..." docker compose --profile cloudflare up -d --build
 ```
 
-- Uses a multi-stage `node:22-alpine` image (`~110 MB`, non-root user, built-in `/api/health` check, `384 MB` memory cap).
-- For HTTPS with SSE streaming (buffering disabled), see [`deploy/Caddyfile.example`](./deploy/Caddyfile.example).
+- Uses a multi-stage `node:22-alpine` image (`~110 MB`, non-root `omni` user, built-in `/api/health` check).
+- For direct VPS HTTPS with Split-Plane isolation (public `/v1/*`, Tailscale-only `/api/admin/*`) and SSE streaming (`flush_interval -1`), see [`docs/Caddyfile.example`](./docs/Caddyfile.example).
 
 ### Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `20128` | HTTP server port (Dashboard + Proxy + Admin API) |
-| `HOSTNAME` | `127.0.0.1` | Bind address (set `0.0.0.0` in Docker / VPS) |
-| `DATA_DIR` | `./data` | SQLite database (`omni.sqlite`) and auto-generated AES master key |
+| `HOSTNAME` | `127.0.0.1` | Bind address (keep `127.0.0.1` behind Caddy/tunnels; `0.0.0.0` inside Docker) |
+| `DATA_DIR` | `./data` | SQLite database (`omni.sqlite`), `backups/`, and auto-generated AES master key |
 | `PLUGINS_DIR` | `./plugins` | Hot-watched folder for user `.provider.yaml` / `.provider.mjs` modules |
-| `REQUIRE_API_KEY` | `false` (auto `true` if non-localhost) | Require Bearer `omni_sk_...` key on `/v1/*` and `/e/*` |
-| `OMNI_MASTER_KEY` | Auto-generated | Optional 64-char hex AES-256-GCM master key for credential encryption |
+| `REQUIRE_API_KEY` | `true` | Enforce Virtual API Key on `/v1/*`, `/e/*`, and `/v1beta/*` (always `true` over tunnels) |
+| `OMNI_MASTER_KEY` | Auto-generated | Optional 64-char hex AES-256-GCM master key for credential & proxy encryption |
+| `OMNI_SESSION_SECRET` | HKDF-derived | Optional 64-char hex session-signing secret (derived from master key via HKDF if omitted) |
+| `OMNI_SETUP_TOKEN` | Auto-generated | Optional one-time token required for headless/remote first-run Admin setup |
+| `CLOUDFLARE_TUNNEL_TOKEN` | — | Optional token for the `docker compose --profile cloudflare` sidecar |
+| `CLOUDFLARED_PATH` / `TAILSCALE_PATH` | Auto-detected | Optional explicit binary path override for tunnel CLIs |
 
 ---
 
@@ -306,7 +239,7 @@ docker compose up -d --build
 # Strict TypeScript check across all 10 workspace packages
 pnpm typecheck
 
-# Run full unit, conformance, and E2E test suite (10 suites, 20 tests)
+# Run full unit, conformance, security, proxy, CLI, and E2E test suite (15 suites, 44 tests)
 pnpm test
 ```
 
