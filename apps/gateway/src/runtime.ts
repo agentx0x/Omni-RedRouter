@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import {
   AlertNotifier,
@@ -10,8 +11,24 @@ import {
   type BudgetPolicy,
   type NotifierChannel,
 } from '@omni/core';
-import { OmniDatabase, OmniRepositories, loadOrCreateMasterKey, type BudgetRecord } from '@omni/db';
+import {
+  OmniDatabase,
+  OmniRepositories,
+  deriveSubkey,
+  loadOrCreateMasterKey,
+  type BudgetRecord,
+} from '@omni/db';
 import { registerBuiltinProviders } from '@omni/providers-builtin';
+import {
+  BruteForceGuard,
+  DEFAULT_SECURITY_CONFIG,
+  type SecurityConfig,
+} from './security.ts';
+import {
+  TunnelService,
+  type TunnelExecFn,
+  type TunnelSpawnFn,
+} from './tunnel.ts';
 import { UpdateService, type ExecCommandFn, type InstallMode } from './updater.ts';
 import { getAppVersion } from './version.ts';
 
@@ -20,6 +37,9 @@ export interface RuntimeOptions {
   dbPath?: string;
   pluginsDir?: string;
   masterKeyEnv?: string;
+  sessionSecretEnv?: string;
+  setupToken?: string;
+  port?: number;
   fetchImpl?: typeof globalThis.fetch;
   watchPlugins?: boolean;
   repoRoot?: string;
@@ -27,6 +47,8 @@ export interface RuntimeOptions {
   updateExecImpl?: ExecCommandFn;
   installModeOverride?: InstallMode;
   enableAutoUpdatePolling?: boolean;
+  tunnelExecImpl?: TunnelExecFn;
+  tunnelSpawnImpl?: TunnelSpawnFn;
 }
 
 export class OmniRuntime {
@@ -40,12 +62,15 @@ export class OmniRuntime {
   public readonly notifier: AlertNotifier;
   public readonly cache: ResponseCache;
   public readonly sessionSecret: Buffer;
+  public readonly bruteForce: BruteForceGuard;
+  public readonly tunnel: TunnelService;
   public readonly dataDir: string;
   public readonly pluginsDir: string;
   public readonly startedAt: number;
   public readonly version: string;
   public readonly fetchImpl: typeof globalThis.fetch;
   public readonly updater: UpdateService;
+  public setupToken: string | null;
 
   constructor(opts: RuntimeOptions = {}) {
     this.startedAt = Date.now();
@@ -56,6 +81,16 @@ export class OmniRuntime {
     const keyPath = dbPath === ':memory:' ? undefined : path.join(dataDir, 'master.key');
     const masterKey = loadOrCreateMasterKey(opts.masterKeyEnv ?? process.env.OMNI_MASTER_KEY, keyPath);
 
+    // Derive an independent session-signing secret (never reuse raw DB master key directly)
+    const envSessionSecret = (opts.sessionSecretEnv ?? process.env.OMNI_SESSION_SECRET)?.trim();
+    if (envSessionSecret && envSessionSecret.length > 0) {
+      this.sessionSecret = /^[0-9a-fA-F]{64}$/.test(envSessionSecret)
+        ? Buffer.from(envSessionSecret, 'hex')
+        : crypto.createHash('sha256').update(envSessionSecret).digest();
+    } else {
+      this.sessionSecret = deriveSubkey(masterKey, 'omni-session-v1');
+    }
+
     this.db = new OmniDatabase({ dbPath });
     this.repos = new OmniRepositories(this.db, masterKey);
     this.eventBus = new OmniEventBus(150);
@@ -65,9 +100,17 @@ export class OmniRuntime {
     this.planner = new RoutePlanner();
     this.notifier = new AlertNotifier({ fetchImpl: opts.fetchImpl });
     this.cache = new ResponseCache();
-    this.sessionSecret = masterKey;
+    this.bruteForce = new BruteForceGuard();
     this.pluginsDir = opts.pluginsDir ?? process.env.PLUGINS_DIR ?? path.resolve(process.cwd(), 'plugins');
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+    this.tunnel = new TunnelService({
+      repos: this.repos,
+      eventBus: this.eventBus,
+      masterKey,
+      port: opts.port ?? Number(process.env.PORT ?? 20128),
+      execImpl: opts.tunnelExecImpl,
+      spawnImpl: opts.tunnelSpawnImpl,
+    });
     this.updater = new UpdateService({
       db: this.db,
       repos: this.repos,
@@ -79,6 +122,15 @@ export class OmniRuntime {
       execImpl: opts.updateExecImpl,
       installModeOverride: opts.installModeOverride,
     });
+
+    if (this.repos.countUsers() === 0) {
+      this.setupToken =
+        opts.setupToken?.trim() ||
+        process.env.OMNI_SETUP_TOKEN?.trim() ||
+        crypto.randomBytes(12).toString('base64url');
+    } else {
+      this.setupToken = null;
+    }
 
     registerBuiltinProviders(this.registry);
     this.ensureDefaults();
@@ -107,6 +159,29 @@ export class OmniRuntime {
         continuationMode: 'full',
       });
     }
+  }
+
+  getSecurityConfig(): SecurityConfig {
+    const saved = this.repos.getSetting<Partial<SecurityConfig>>('security_config');
+    return {
+      ...DEFAULT_SECURITY_CONFIG,
+      ...(saved ?? {}),
+      allowedHosts: Array.isArray(saved?.allowedHosts) ? saved.allowedHosts : DEFAULT_SECURITY_CONFIG.allowedHosts,
+      corsOrigins: Array.isArray(saved?.corsOrigins) ? saved.corsOrigins : DEFAULT_SECURITY_CONFIG.corsOrigins,
+    };
+  }
+
+  hasSavedSecurityConfig(): boolean {
+    return this.repos.getSetting('security_config') !== null;
+  }
+
+  updateSecurityConfig(patch: Partial<SecurityConfig>): SecurityConfig {
+    const next: SecurityConfig = {
+      ...this.getSecurityConfig(),
+      ...patch,
+    };
+    this.repos.setSetting('security_config', next);
+    return next;
   }
 
   expandBudgetScopeKeys(b: BudgetRecord): string[] {
@@ -179,7 +254,6 @@ export class OmniRuntime {
 
   syncBudgetsFromDb(): void {
     const policies: BudgetPolicy[] = [];
-    // Explicit user budgets from DB (expanding `provider_each` templates across every connection of that provider)
     for (const b of this.repos.listBudgets()) {
       if (!b.enabled) continue;
       const scopeKeys = this.expandBudgetScopeKeys(b);
@@ -193,7 +267,6 @@ export class OmniRuntime {
         });
       }
     }
-    // Provider default budgets for connections that don't have an explicit whole-account override
     const explicitAccountIds = new Set(
       policies.filter((p) => p.scopeKey.startsWith('account:')).map((p) => p.scopeKey.slice(8))
     );
@@ -222,6 +295,7 @@ export class OmniRuntime {
   }
 
   close(): void {
+    this.tunnel.close();
     this.updater.stopBackgroundPolling();
     this.registry.close();
     this.db.close();

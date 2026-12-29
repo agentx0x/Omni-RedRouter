@@ -2,7 +2,8 @@ export type AlertEvent =
   | { kind: 'quota_exhausted'; connectionId: string; providerId: string; label: string; detail: string }
   | { kind: 'account_restricted'; connectionId: string; providerId: string; label: string; detail: string }
   | { kind: 'auth_invalid'; connectionId: string; providerId: string; label: string; detail: string }
-  | { kind: 'budget_threshold'; scopeKey: string; pct: number; detail: string };
+  | { kind: 'budget_threshold'; scopeKey: string; pct: number; detail: string }
+  | { kind: 'security_alert'; action: string; ip: string | null; detail: string };
 
 export interface NotifierChannel {
   id: string;
@@ -30,7 +31,11 @@ export class AlertNotifier {
   async notify(ev: AlertEvent): Promise<number> {
     if (this.channels.length === 0) return 0;
     const dedupKey =
-      ev.kind === 'budget_threshold' ? `${ev.kind}:${ev.scopeKey}` : `${ev.kind}:${ev.connectionId}`;
+      ev.kind === 'budget_threshold'
+        ? `${ev.kind}:${ev.scopeKey}`
+        : ev.kind === 'security_alert'
+          ? `${ev.kind}:${ev.action}:${ev.ip ?? 'unknown'}`
+          : `${ev.kind}:${ev.connectionId}`;
     const now = Date.now();
     const prev = this.lastSent.get(dedupKey) ?? 0;
     if (now - prev < this.cooldownMs) return 0;
@@ -39,7 +44,9 @@ export class AlertNotifier {
     const text =
       ev.kind === 'budget_threshold'
         ? `⚠️ [Omni-RedRouter] Budget ${ev.scopeKey} reached ${ev.pct}% — ${ev.detail}`
-        : `🚨 [Omni-RedRouter] ${ev.kind.toUpperCase()} on ${ev.label} (${ev.providerId}): ${ev.detail}`;
+        : ev.kind === 'security_alert'
+          ? `🛡️ [Omni-RedRouter] SECURITY ALERT (${ev.action}) from ${ev.ip ?? 'unknown'}: ${ev.detail}`
+          : `🚨 [Omni-RedRouter] ${ev.kind.toUpperCase()} on ${ev.label} (${ev.providerId}): ${ev.detail}`;
 
     let sent = 0;
     await Promise.allSettled(

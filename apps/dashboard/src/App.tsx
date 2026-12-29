@@ -14,6 +14,7 @@ import {
   KeyRound,
   Layers,
   LayoutDashboard,
+  LogOut,
   Menu,
   Monitor,
   Pause,
@@ -24,6 +25,7 @@ import {
   Server,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   Trash2,
   Upload,
@@ -34,9 +36,11 @@ import {
   apiFetch,
   formatCompact,
   useLiveEvents,
+  type AuthStatusResponse,
   type OverviewData,
   type ProviderItem,
 } from './lib/api';
+import { AuthGate } from './components/AuthGate';
 import { QuotaRing, SpotlightKpiCard } from './components/MotionWidgets';
 import { TrafficRiver } from './components/TrafficRiver';
 import { RouteFlowBuilder } from './components/RouteFlowBuilder';
@@ -102,7 +106,16 @@ export default function App() {
   const [translatorHandoff, setTranslatorHandoff] = useState<TranslatorHandoff | null>(null);
   const [playgroundHandoff, setPlaygroundHandoff] = useState<PlaygroundHandoff | null>(null);
 
-  const { pulseCount, lastFailover } = useLiveEvents(paused);
+  const authQ = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: () => apiFetch<AuthStatusResponse>('/api/auth/status'),
+    retry: false,
+  });
+
+  const isAuthenticated = authQ.data?.authenticated === true;
+  const currentUser = authQ.data?.user ?? null;
+
+  const { pulseCount, lastFailover } = useLiveEvents(paused || !isAuthenticated);
 
   // Sync active tab with URL query param so views are shareable and survive refresh
   useEffect(() => {
@@ -131,27 +144,32 @@ export default function App() {
   const overviewQ = useQuery({
     queryKey: ['overview'],
     queryFn: () => apiFetch<OverviewData>('/api/admin/overview'),
-    refetchInterval: paused ? false : 4000,
+    enabled: isAuthenticated,
+    refetchInterval: paused || !isAuthenticated ? false : 4000,
   });
 
   const providersQ = useQuery({
     queryKey: ['providers'],
     queryFn: () => apiFetch<{ providers: ProviderItem[]; errors: Array<{ file: string; error: string }> }>('/api/admin/providers'),
+    enabled: isAuthenticated,
   });
 
   const combosQ = useQuery({
     queryKey: ['combos'],
     queryFn: () => apiFetch<{ combos: Array<{ id: string; name: string; strategy: string; continuationMode: string; steps: Array<{ id: string; target: string }> }> }>('/api/admin/combos'),
+    enabled: isAuthenticated,
   });
 
   const endpointsQ = useQuery({
     queryKey: ['endpoints'],
     queryFn: () => apiFetch<{ endpoints: EndpointItem[] }>('/api/admin/endpoints'),
+    enabled: isAuthenticated,
   });
 
   const keysQ = useQuery({
     queryKey: ['keys'],
     queryFn: () => apiFetch<{ keys: ApiKeyItem[] }>('/api/admin/keys'),
+    enabled: isAuthenticated,
   });
 
   const ov = overviewQ.data;
@@ -159,6 +177,54 @@ export default function App() {
     () => ov?.recentLogs.find((l) => l.id === selectedLogId) ?? null,
     [ov, selectedLogId]
   );
+
+  const handleSignOut = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore
+    }
+    qc.clear();
+    void authQ.refetch();
+  };
+
+  if (authQ.isLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--omni-bg)] text-xs text-zinc-400">
+        Checking gateway security...
+      </div>
+    );
+  }
+
+  if (authQ.isError) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[var(--omni-bg)] px-4 text-center text-xs text-zinc-300">
+        <div className="text-sm font-medium text-red-400">Could not reach gateway auth status</div>
+        <div className="max-w-md text-zinc-400">
+          {authQ.error instanceof Error ? authQ.error.message : 'Check that Omni-RedRouter is running.'}
+        </div>
+        <button
+          type="button"
+          onClick={() => void authQ.refetch()}
+          className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (authQ.data && !authQ.data.authenticated) {
+    return (
+      <AuthGate
+        status={authQ.data}
+        onAuthenticated={() => {
+          void qc.invalidateQueries();
+          void authQ.refetch();
+        }}
+      />
+    );
+  }
 
   const totalTokens = (ov?.stats.inputTokens ?? 0) + (ov?.stats.outputTokens ?? 0);
   const successRate =
@@ -237,20 +303,45 @@ export default function App() {
         ))}
       </nav>
 
-      {/* Compact Runtime Footer */}
-      <div className="mt-3 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
-        <div className="flex items-center justify-between px-1">
-          <span className="inline-flex items-center gap-1.5 text-zinc-400">
-            <Server className="h-3.5 w-3.5 text-zinc-500" /> RAM
-          </span>
-          <span className="tabular-nums font-mono text-zinc-200">{ov?.system.memoryRssMb ?? '—'} MB</span>
+      {/* Compact Runtime & User Footer */}
+      <div className="mt-3 space-y-2.5 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
+        <div>
+          <div className="flex items-center justify-between px-1">
+            <span className="inline-flex items-center gap-1.5 text-zinc-400">
+              <Server className="h-3.5 w-3.5 text-zinc-500" /> RAM
+            </span>
+            <span className="tabular-nums font-mono text-zinc-200">{ov?.system.memoryRssMb ?? '—'} MB</span>
+          </div>
+          <div className="mt-2 h-1 overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className="h-full rounded-full bg-emerald-500 transition-all duration-500"
+              style={{ width: `${Math.min(100, Math.round(((ov?.system.memoryRssMb ?? 64) / 256) * 100))}%` }}
+            />
+          </div>
         </div>
-        <div className="mt-2 h-1 overflow-hidden rounded-full bg-zinc-800">
-          <div
-            className="h-full rounded-full bg-emerald-500 transition-all duration-500"
-            style={{ width: `${Math.min(100, Math.round(((ov?.system.memoryRssMb ?? 64) / 256) * 100))}%` }}
-          />
-        </div>
+        {currentUser && (
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-zinc-900/70 px-2 py-1.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 truncate text-xs font-medium text-zinc-200">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span className="truncate">{currentUser.username}</span>
+              </div>
+              <div className="font-mono text-[10px] text-zinc-500 uppercase">
+                {currentUser.role}
+                {currentUser.totpEnabled ? ' · 2FA' : ''}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              title="Sign out"
+              aria-label="Sign out"
+              className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     </>
   );
@@ -598,7 +689,14 @@ export default function App() {
             />
           )}
 
-          {tab === 'settings' && <SettingsView />}
+          {tab === 'settings' && (
+            <SettingsView
+              onSessionInvalidated={() => {
+                qc.clear();
+                void authQ.refetch();
+              }}
+            />
+          )}
         </main>
       </div>
 

@@ -45,6 +45,10 @@ interface SnippetsResponse {
   baseUrl: string;
   openaiBaseUrl?: string;
   anthropicBaseUrl?: string;
+  localBaseUrl?: string;
+  tunnelBaseUrl?: string | null;
+  tunnelPublicUrl?: string | null;
+  tunnelMode?: string | null;
   surfaces?: EndpointSurfaces;
   snippets: {
     claudeCode: string;
@@ -112,6 +116,7 @@ export function EndpointsView({
   const [generatingKey, setGeneratingKey] = useState(false);
 
   const [selectedSlug, setSelectedSlug] = useState<string>('default');
+  const [snippetTarget, setSnippetTarget] = useState<'local' | 'tunnel'>('local');
   const [snippetsData, setSnippetsData] = useState<SnippetsResponse | null>(null);
   const [snippetTab, setSnippetTab] = useState<SnippetTab>('cursor');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -143,10 +148,18 @@ export function EndpointsView({
     });
   };
 
-  const loadSnippets = async (targetSlug: string, preferredSurfaces?: EndpointSurfaces) => {
+  const loadSnippets = async (
+    targetSlug: string,
+    preferredSurfaces?: EndpointSurfaces,
+    targetMode: 'local' | 'tunnel' = snippetTarget
+  ) => {
     setSelectedSlug(targetSlug);
+    setSnippetTarget(targetMode);
     try {
-      const data = await apiFetch<SnippetsResponse>(`/api/admin/endpoints/${encodeURIComponent(targetSlug)}/snippets`);
+      const qs = targetMode === 'tunnel' ? '?target=tunnel' : '';
+      const data = await apiFetch<SnippetsResponse>(
+        `/api/admin/endpoints/${encodeURIComponent(targetSlug)}/snippets${qs}`
+      );
       setSnippetsData(data);
       const s = normalizeSurfaces(preferredSurfaces ?? data.surfaces);
       if (s.anthropic && !s.openai) setSnippetTab('claudeCode');
@@ -639,14 +652,38 @@ export function EndpointsView({
               </div>
             </div>
             {snippetsData && (
-              <button
-                type="button"
-                onClick={() => void copyText('snippet-code', renderedSnippet, 'Copied setup snippet')}
-                className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
-              >
-                {copiedId === 'snippet-code' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                {copiedId === 'snippet-code' ? 'Copied' : 'Copy snippet'}
-              </button>
+              <div className="flex items-center gap-1.5">
+                {snippetsData.tunnelBaseUrl && (
+                  <div className="inline-flex rounded-lg bg-zinc-950 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => void loadSnippets(selectedSlug, undefined, 'local')}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        snippetTarget === 'local' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Local
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void loadSnippets(selectedSlug, undefined, 'tunnel')}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        snippetTarget === 'tunnel' ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Tunnel HTTPS
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void copyText('snippet-code', renderedSnippet, 'Copied setup snippet')}
+                  className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                >
+                  {copiedId === 'snippet-code' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  {copiedId === 'snippet-code' ? 'Copied' : 'Copy snippet'}
+                </button>
+              </div>
             )}
           </div>
 

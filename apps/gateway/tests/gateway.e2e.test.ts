@@ -5,6 +5,15 @@ import { describe, expect, it } from 'vitest';
 import { createGatewayApp } from '../src/app.ts';
 import { OmniRuntime } from '../src/runtime.ts';
 
+async function authCookie(app: ReturnType<typeof createGatewayApp>): Promise<string> {
+  const res = await app.request('/api/auth/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: 'testadminpassword' }),
+  });
+  return (res.headers.get('set-cookie') ?? '').match(/omni_session=[^;]+/)?.[0] ?? '';
+}
+
 describe('@omni/gateway E2E', () => {
   it('routes through custom endpoint, fails over from WorkBuddy 11140 to Inferway, and updates one-glance overview', async () => {
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
@@ -37,18 +46,19 @@ describe('@omni/gateway E2E', () => {
 
     const runtime = new OmniRuntime({ dataDir: ':memory:', watchPlugins: false, fetchImpl: mockFetch });
     const app = createGatewayApp(runtime, { requireApiKey: true });
+    const cookie = await authCookie(app);
 
     // 1. Add WorkBuddy + Inferway accounts via Admin API
     const r1 = await app.request('/api/admin/connections', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ providerId: 'workbuddy', label: 'WB Main', priority: 1, credential: { region: 'intl', apiKey: 'wb_tok' } }),
     });
     expect(r1.status).toBe(201);
 
     const r2 = await app.request('/api/admin/connections', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ providerId: 'inferway', label: 'Inferway Free #1', priority: 2, credential: { apiKey: 'inferway_live_abc' } }),
     });
     expect(r2.status).toBe(201);
@@ -56,7 +66,7 @@ describe('@omni/gateway E2E', () => {
     // 2. Create Combo: WorkBuddy -> Inferway
     await app.request('/api/admin/combos', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({
         name: 'coding-max',
         steps: [
@@ -69,13 +79,13 @@ describe('@omni/gateway E2E', () => {
     // 3. Create custom endpoint + API key
     const epRes = await app.request('/api/admin/endpoints', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ slug: 'coding', name: 'My Coding API', defaultModel: 'combo/coding-max' }),
     });
     const epJson = (await epRes.json()) as { endpoint: { id: string } };
     const keyRes = await app.request('/api/admin/keys', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ label: 'Cursor', endpointId: epJson.endpoint.id }),
     });
     const { rawKey } = (await keyRes.json()) as { rawKey: string };
@@ -99,7 +109,7 @@ describe('@omni/gateway E2E', () => {
     expect(chatJson.choices[0]!.message.content).toBe('Seamless failover to Inferway!');
 
     // 6. Verify One-Glance Overview reflects the request & failover
-    const ovRes = await app.request('/api/admin/overview');
+    const ovRes = await app.request('/api/admin/overview', { headers: { Cookie: cookie } });
     const ov = (await ovRes.json()) as { stats: { requests: number; failovers: number } };
     expect(ov.stats.requests).toBe(1);
     expect(ov.stats.failovers).toBe(1);
@@ -140,23 +150,24 @@ describe('@omni/gateway E2E', () => {
     try {
       runtime = new OmniRuntime({ dataDir: tmpDir, watchPlugins: false, fetchImpl: mockFetch });
       let app = createGatewayApp(runtime, { requireApiKey: false });
+      const cookie = await authCookie(app);
 
       // 1. Add 2 WorkBuddy accounts
       await app.request('/api/admin/connections', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
         body: JSON.stringify({ providerId: 'workbuddy', label: 'WB Primary', priority: 1, credential: { region: 'intl', apiKey: 'wb_tok_1' } }),
       });
       await app.request('/api/admin/connections', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
         body: JSON.stringify({ providerId: 'workbuddy', label: 'WB Backup', priority: 2, credential: { region: 'intl', apiKey: 'wb_tok_2' } }),
       });
 
       // 2. Create a `provider_each` hard cap of 300 tokens/day on `glm-5`
       const bRes = await app.request('/api/admin/budgets', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
         body: JSON.stringify({
           scopeKind: 'provider_each',
           scopeId: 'workbuddy',
@@ -172,7 +183,7 @@ describe('@omni/gateway E2E', () => {
       expect(bCreated.budgets[0]!.scopeId).toBe('workbuddy::glm-5');
 
       // 3. Check enriched GET /api/admin/budgets has provider name, model, and account breakdown
-      const listRes = await app.request('/api/admin/budgets');
+      const listRes = await app.request('/api/admin/budgets', { headers: { Cookie: cookie } });
       expect(listRes.status).toBe(200);
       const listJson = (await listRes.json()) as {
         globalFreeze: boolean;
@@ -228,7 +239,10 @@ describe('@omni/gateway E2E', () => {
       expect(c4AfterRestart.status).toBe(429);
 
       // 8. Manual reset restores capacity immediately
-      const resetRes = await app.request(`/api/admin/budgets/${budgetId}/reset`, { method: 'POST' });
+      const resetRes = await app.request(`/api/admin/budgets/${budgetId}/reset`, {
+        method: 'POST',
+        headers: { Cookie: cookie },
+      });
       expect(resetRes.status).toBe(200);
       const c5AfterReset = await app.request('/v1/chat/completions', {
         method: 'POST',
@@ -240,7 +254,7 @@ describe('@omni/gateway E2E', () => {
       // 9. Global Emergency Freeze blocks with 503 until unfrozen
       const freezeRes = await app.request('/api/admin/budgets/freeze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
         body: JSON.stringify({ frozen: true }),
       });
       expect(freezeRes.status).toBe(200);
@@ -253,14 +267,14 @@ describe('@omni/gateway E2E', () => {
 
       await app.request('/api/admin/budgets/freeze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
         body: JSON.stringify({ frozen: false }),
       });
 
       // 10. Pause budget via PATCH
       const patchRes = await app.request(`/api/admin/budgets/${budgetId}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
         body: JSON.stringify({ enabled: false }),
       });
       expect(patchRes.status).toBe(200);

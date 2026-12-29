@@ -150,10 +150,43 @@ export interface ApiKeyRecord {
   label: string;
   keyPrefix: string;
   scopes: string[];
+  allowedIps: string[];
   expiresAt: number | null;
   enabled: boolean;
   lastUsedAt: number | null;
   createdAt: number;
+}
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  role: 'admin' | 'operator' | 'viewer';
+  totpEnabled: boolean;
+  createdAt: number;
+}
+
+export interface SessionRecord {
+  id: string;
+  userId: string;
+  ip: string | null;
+  userAgent: string | null;
+  createdAt: number;
+  expiresAt: number;
+  lastSeenAt: number;
+  revokedAt: number | null;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  ts: number;
+  actorType: 'user' | 'apikey' | 'system' | 'anonymous';
+  actorId: string | null;
+  actorLabel: string | null;
+  action: string;
+  target: string | null;
+  ip: string | null;
+  status: 'ok' | 'denied' | 'error';
+  detail: Record<string, unknown>;
 }
 
 export interface BudgetWindowSpec {
@@ -546,7 +579,13 @@ export class OmniRepositories {
     return rows.map((r) => this.mapApiKey(r));
   }
 
-  createApiKey(input: { label: string; endpointId?: string | null; scopes?: string[]; expiresAt?: number | null }): {
+  createApiKey(input: {
+    label: string;
+    endpointId?: string | null;
+    scopes?: string[];
+    allowedIps?: string[];
+    expiresAt?: number | null;
+  }): {
     record: ApiKeyRecord;
     rawKey: string;
   } {
@@ -555,12 +594,49 @@ export class OmniRepositories {
     const now = Date.now();
     this.db.sqlite
       .prepare(
-        `INSERT INTO api_keys (id, endpoint_id, label, key_prefix, key_hash, scopes_json, expires_at, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
+        `INSERT INTO api_keys (id, endpoint_id, label, key_prefix, key_hash, scopes_json, allowed_ips_json, expires_at, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
       )
-      .run(id, input.endpointId ?? null, input.label, prefix, hash, JSON.stringify(input.scopes ?? ['chat']), input.expiresAt ?? null, now);
+      .run(
+        id,
+        input.endpointId ?? null,
+        input.label,
+        prefix,
+        hash,
+        JSON.stringify(input.scopes && input.scopes.length > 0 ? input.scopes : ['chat']),
+        JSON.stringify(input.allowedIps ?? []),
+        input.expiresAt ?? null,
+        now
+      );
     const row = this.db.sqlite.prepare('SELECT * FROM api_keys WHERE id = ?').get(id) as Record<string, unknown>;
     return { record: this.mapApiKey(row), rawKey: raw };
+  }
+
+  updateApiKey(
+    id: string,
+    patch: Partial<{ label: string; enabled: boolean; scopes: string[]; allowedIps: string[]; expiresAt: number | null }>
+  ): ApiKeyRecord | null {
+    const existingRow = this.db.sqlite.prepare('SELECT * FROM api_keys WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existingRow) return null;
+    const existing = this.mapApiKey(existingRow);
+    this.db.sqlite
+      .prepare(
+        `UPDATE api_keys
+         SET label = ?, enabled = ?, scopes_json = ?, allowed_ips_json = ?, expires_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.label ?? existing.label,
+        (patch.enabled ?? existing.enabled) ? 1 : 0,
+        JSON.stringify(patch.scopes ?? existing.scopes),
+        JSON.stringify(patch.allowedIps ?? existing.allowedIps),
+        patch.expiresAt !== undefined ? patch.expiresAt : existing.expiresAt,
+        id
+      );
+    const row = this.db.sqlite.prepare('SELECT * FROM api_keys WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.mapApiKey(row);
   }
 
   verifyApiKey(rawKey: string): ApiKeyRecord | null {
@@ -587,6 +663,7 @@ export class OmniRepositories {
       label: String(r.label),
       keyPrefix: String(r.key_prefix),
       scopes: JSON.parse(String(r.scopes_json || '["chat"]')),
+      allowedIps: JSON.parse(String(r.allowed_ips_json || '[]')),
       expiresAt: r.expires_at ? Number(r.expires_at) : null,
       enabled: Number(r.enabled) === 1,
       lastUsedAt: r.last_used_at ? Number(r.last_used_at) : null,
@@ -1010,31 +1087,51 @@ export class OmniRepositories {
     return Number(row.cnt ?? 0);
   }
 
-  listUsers(): Array<{ id: string; username: string; role: 'admin' | 'operator' | 'viewer'; createdAt: number }> {
-    const rows = this.db.sqlite.prepare('SELECT id, username, role, created_at FROM users ORDER BY created_at ASC').all() as Record<
-      string,
-      unknown
-    >[];
+  countAdmins(): number {
+    const row = this.db.sqlite.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get() as { cnt: number };
+    return Number(row.cnt ?? 0);
+  }
+
+  listUsers(): UserRecord[] {
+    const rows = this.db.sqlite
+      .prepare('SELECT id, username, role, totp_enabled, created_at FROM users ORDER BY created_at ASC')
+      .all() as Record<string, unknown>[];
     return rows.map((r) => ({
       id: String(r.id),
       username: String(r.username),
       role: String(r.role) as 'admin' | 'operator' | 'viewer',
+      totpEnabled: Number(r.totp_enabled ?? 0) === 1,
       createdAt: Number(r.created_at),
     }));
   }
 
-  createUser(input: { username: string; password: string; role: 'admin' | 'operator' | 'viewer' }) {
-    const id = `usr_${crypto.randomBytes(6).toString('hex')}`;
-    const now = Date.now();
-    this.db.sqlite
-      .prepare('INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, input.username.trim().toLowerCase(), hashPassword(input.password), input.role, now);
-    return { id, username: input.username.trim().toLowerCase(), role: input.role, createdAt: now };
+  getUserById(id: string): UserRecord | null {
+    const row = this.db.sqlite
+      .prepare('SELECT id, username, role, totp_enabled, created_at FROM users WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      username: String(row.username),
+      role: String(row.role) as 'admin' | 'operator' | 'viewer',
+      totpEnabled: Number(row.totp_enabled ?? 0) === 1,
+      createdAt: Number(row.created_at),
+    };
   }
 
-  verifyUserLogin(username: string, password: string): { id: string; username: string; role: 'admin' | 'operator' | 'viewer' } | null {
+  createUser(input: { username: string; password: string; role: 'admin' | 'operator' | 'viewer' }): UserRecord {
+    const id = `usr_${crypto.randomBytes(6).toString('hex')}`;
+    const now = Date.now();
+    const cleanUser = input.username.trim().toLowerCase();
+    this.db.sqlite
+      .prepare('INSERT INTO users (id, username, password_hash, role, totp_enabled, created_at) VALUES (?, ?, ?, ?, 0, ?)')
+      .run(id, cleanUser, hashPassword(input.password), input.role, now);
+    return { id, username: cleanUser, role: input.role, totpEnabled: false, createdAt: now };
+  }
+
+  verifyUserLogin(username: string, password: string): UserRecord | null {
     const row = this.db.sqlite
-      .prepare('SELECT id, username, password_hash, role FROM users WHERE username = ?')
+      .prepare('SELECT id, username, password_hash, role, totp_enabled, created_at FROM users WHERE username = ?')
       .get(username.trim().toLowerCase()) as Record<string, unknown> | undefined;
     if (!row) return null;
     if (!verifyPassword(password, String(row.password_hash))) return null;
@@ -1042,12 +1139,195 @@ export class OmniRepositories {
       id: String(row.id),
       username: String(row.username),
       role: String(row.role) as 'admin' | 'operator' | 'viewer',
+      totpEnabled: Number(row.totp_enabled ?? 0) === 1,
+      createdAt: Number(row.created_at),
     };
   }
 
+  updateUserPassword(userId: string, newPassword: string): boolean {
+    const res = this.db.sqlite
+      .prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+      .run(hashPassword(newPassword), userId);
+    if (Number(res.changes) > 0) {
+      this.revokeAllUserSessions(userId);
+      return true;
+    }
+    return false;
+  }
+
+  setUserTotp(userId: string, secret: string | null, enabled: boolean): boolean {
+    const enc = secret ? encryptJson({ secret }, this.masterKey) : null;
+    const res = this.db.sqlite
+      .prepare('UPDATE users SET totp_secret_enc = ?, totp_enabled = ? WHERE id = ?')
+      .run(enc, enabled ? 1 : 0, userId);
+    return Number(res.changes) > 0;
+  }
+
+  getUserTotpSecret(userId: string): string | null {
+    const row = this.db.sqlite.prepare('SELECT totp_secret_enc FROM users WHERE id = ?').get(userId) as
+      | { totp_secret_enc?: string | null }
+      | undefined;
+    if (!row?.totp_secret_enc) return null;
+    try {
+      const parsed = decryptJson<{ secret?: string }>(String(row.totp_secret_enc), this.masterKey);
+      return typeof parsed.secret === 'string' ? parsed.secret : null;
+    } catch {
+      return null;
+    }
+  }
+
   deleteUser(id: string): boolean {
+    this.revokeAllUserSessions(id);
     const res = this.db.sqlite.prepare('DELETE FROM users WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  // --- Revocable Sessions ---
+  createSession(input: { userId: string; ip?: string | null; userAgent?: string | null; ttlMs?: number }): SessionRecord {
+    const id = `ses_${crypto.randomBytes(16).toString('base64url')}`;
+    const now = Date.now();
+    const expiresAt = now + (input.ttlMs ?? 7 * 86400_000);
+    const ip = input.ip ? input.ip.slice(0, 128) : null;
+    const ua = input.userAgent ? input.userAgent.slice(0, 256) : null;
+    this.db.sqlite
+      .prepare(
+        `INSERT INTO sessions (id, user_id, ip, user_agent, created_at, expires_at, last_seen_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`
+      )
+      .run(id, input.userId, ip, ua, now, expiresAt, now);
+    return { id, userId: input.userId, ip, userAgent: ua, createdAt: now, expiresAt, lastSeenAt: now, revokedAt: null };
+  }
+
+  getActiveSession(sessionId: string): SessionRecord | null {
+    const now = Date.now();
+    const row = this.db.sqlite
+      .prepare('SELECT * FROM sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?')
+      .get(sessionId, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const lastSeen = Number(row.last_seen_at);
+    if (now - lastSeen > 60_000) {
+      this.db.sqlite.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(now, sessionId);
+    }
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      ip: row.ip ? String(row.ip) : null,
+      userAgent: row.user_agent ? String(row.user_agent) : null,
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      lastSeenAt: now - lastSeen > 60_000 ? now : lastSeen,
+      revokedAt: null,
+    };
+  }
+
+  listUserSessions(userId: string): SessionRecord[] {
+    const now = Date.now();
+    const rows = this.db.sqlite
+      .prepare('SELECT * FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC')
+      .all(userId, now) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      userId: String(row.user_id),
+      ip: row.ip ? String(row.ip) : null,
+      userAgent: row.user_agent ? String(row.user_agent) : null,
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      lastSeenAt: Number(row.last_seen_at),
+      revokedAt: null,
+    }));
+  }
+
+  revokeSession(sessionId: string): boolean {
+    const res = this.db.sqlite
+      .prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(Date.now(), sessionId);
+    return Number(res.changes) > 0;
+  }
+
+  revokeAllUserSessions(userId: string): number {
+    const res = this.db.sqlite
+      .prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+      .run(Date.now(), userId);
+    return Number(res.changes);
+  }
+
+  pruneExpiredSessions(): number {
+    const cutoff = Date.now() - 86400_000;
+    const res = this.db.sqlite
+      .prepare('DELETE FROM sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)')
+      .run(cutoff, cutoff);
+    return Number(res.changes);
+  }
+
+  // --- Security Audit Logs ---
+  recordAuditLog(input: {
+    actorType: AuditLogRecord['actorType'];
+    actorId?: string | null;
+    actorLabel?: string | null;
+    action: string;
+    target?: string | null;
+    ip?: string | null;
+    status?: AuditLogRecord['status'];
+    detail?: Record<string, unknown>;
+  }): AuditLogRecord {
+    const id = `aud_${crypto.randomBytes(6).toString('hex')}`;
+    const ts = Date.now();
+    const status = input.status ?? 'ok';
+    const detail = input.detail ?? {};
+    this.db.sqlite
+      .prepare(
+        `INSERT INTO security_audit_logs (id, ts, actor_type, actor_id, actor_label, action, target, ip, status, detail_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        ts,
+        input.actorType,
+        input.actorId ?? null,
+        input.actorLabel ?? null,
+        input.action,
+        input.target ?? null,
+        input.ip ?? null,
+        status,
+        JSON.stringify(detail)
+      );
+    return {
+      id,
+      ts,
+      actorType: input.actorType,
+      actorId: input.actorId ?? null,
+      actorLabel: input.actorLabel ?? null,
+      action: input.action,
+      target: input.target ?? null,
+      ip: input.ip ?? null,
+      status,
+      detail,
+    };
+  }
+
+  listAuditLogs(limit = 100): AuditLogRecord[] {
+    const capped = Math.max(1, Math.min(500, limit));
+    const rows = this.db.sqlite
+      .prepare('SELECT * FROM security_audit_logs ORDER BY ts DESC LIMIT ?')
+      .all(capped) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      ts: Number(r.ts),
+      actorType: String(r.actor_type) as AuditLogRecord['actorType'],
+      actorId: r.actor_id ? String(r.actor_id) : null,
+      actorLabel: r.actor_label ? String(r.actor_label) : null,
+      action: String(r.action),
+      target: r.target ? String(r.target) : null,
+      ip: r.ip ? String(r.ip) : null,
+      status: String(r.status) as AuditLogRecord['status'],
+      detail: JSON.parse(String(r.detail_json || '{}')) as Record<string, unknown>,
+    }));
+  }
+
+  pruneOldAuditLogs(maxAgeMs: number): number {
+    const cutoff = Date.now() - maxAgeMs;
+    const res = this.db.sqlite.prepare('DELETE FROM security_audit_logs WHERE ts < ?').run(cutoff);
+    return Number(res.changes);
   }
 
   exportBackupBundle(): string {

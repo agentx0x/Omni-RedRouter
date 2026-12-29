@@ -290,21 +290,148 @@ export interface ImportApplyResponse {
   };
 }
 
+export interface AuthUser {
+  id: string;
+  username: string;
+  role: 'admin' | 'operator' | 'viewer';
+  totpEnabled: boolean;
+  createdAt?: number;
+}
+
+export interface AuthStatusResponse {
+  needsSetup: boolean;
+  authenticated: boolean;
+  user: AuthUser | null;
+  setupTokenRequired: boolean;
+  plane: 'loopback' | 'tailscale-private' | 'public-tunnel';
+  tunnelActive: boolean;
+  tunnelPublic: boolean;
+  allowRemoteAdmin: boolean;
+}
+
+export interface SecurityConfigData {
+  requireApiKey: boolean;
+  allowRemoteAdmin: boolean;
+  require2faForRemoteAdmin: boolean;
+  trustProxy: 'auto' | 'cloudflare' | 'tailscale' | 'caddy' | 'none';
+  allowedHosts: string[];
+  corsOrigins: string[];
+  allowPrivateUrls: boolean;
+  maxLoginAttempts: number;
+  lockoutMinutes: number;
+}
+
+export interface ActiveSessionItem {
+  id: string;
+  userId: string;
+  ip: string | null;
+  userAgent: string | null;
+  createdAt: number;
+  expiresAt: number;
+  lastSeenAt: number;
+}
+
+export interface SecurityStatusResponse {
+  config: SecurityConfigData;
+  plane: 'loopback' | 'tailscale-private' | 'public-tunnel';
+  effectiveRequireApiKey: boolean;
+  tunnel: {
+    running: boolean;
+    mode: string | null;
+    isPublic: boolean;
+    publicUrl: string | null;
+    hostname: string | null;
+  };
+  usersCount: number;
+  totpEnabled: boolean;
+  currentSessionId: string | null;
+  activeSessions: ActiveSessionItem[];
+}
+
+export interface AuditLogItem {
+  id: string;
+  ts: number;
+  actorType: string;
+  actorId: string | null;
+  actorLabel: string | null;
+  action: string;
+  target: string | null;
+  ip: string | null;
+  status: 'ok' | 'denied' | 'error';
+  detail: Record<string, unknown>;
+}
+
+export interface TunnelCapabilitiesData {
+  cloudflared: { installed: boolean; version: string | null };
+  tailscale: {
+    installed: boolean;
+    version: string | null;
+    loggedIn: boolean;
+    dnsName: string | null;
+    backendState: string | null;
+  };
+}
+
+export interface TunnelStatusData {
+  state: 'stopped' | 'starting' | 'running' | 'error';
+  mode: 'cloudflare-quick' | 'cloudflare-named' | 'tailscale-serve' | 'tailscale-funnel' | null;
+  isPublic: boolean;
+  publicUrl: string | null;
+  hostname: string | null;
+  targetPort: number;
+  startedAt: number | null;
+  pid: number | null;
+  error: string | null;
+  logs: string[];
+  capabilities: TunnelCapabilitiesData | null;
+  hasSavedCloudflareToken: boolean;
+  savedCloudflareHostname: string | null;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  totpRequired?: boolean;
+  retryAfterSec?: number;
+
+  constructor(message: string, status: number, extra?: { code?: string; totpRequired?: boolean; retryAfterSec?: number }) {
+    super(message);
+    this.status = status;
+    this.code = extra?.code;
+    this.totpRequired = extra?.totpRequired;
+    this.retryAfterSec = extra?.retryAfterSec;
+  }
+}
+
 export async function apiFetch<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string };
-      if (parsed.error) throw new Error(parsed.error);
-      if (parsed.message) throw new Error(parsed.message);
+      const parsed = JSON.parse(text) as {
+        error?: string | { message?: string };
+        message?: string;
+        code?: string;
+        totpRequired?: boolean;
+        retryAfterSec?: number;
+      };
+      const msg =
+        typeof parsed.error === 'string'
+          ? parsed.error
+          : parsed.error?.message || parsed.message || text || `HTTP ${res.status}`;
+      throw new ApiError(msg, res.status, {
+        code: parsed.code,
+        totpRequired: parsed.totpRequired,
+        retryAfterSec: parsed.retryAfterSec,
+      });
     } catch (e) {
-      if (e instanceof Error && text.startsWith('{') && e.message !== text) throw e;
+      if (e instanceof ApiError) throw e;
     }
-    throw new Error(text || `HTTP ${res.status}`);
+    throw new ApiError(text || `HTTP ${res.status}`, res.status);
   }
   return (await res.json()) as T;
 }
@@ -347,6 +474,8 @@ export function useLiveEvents(paused: boolean) {
     es.addEventListener('plugin.reloaded', push);
     es.addEventListener('update.available', push);
     es.addEventListener('update.progress', push);
+    es.addEventListener('tunnel.status', push);
+    es.addEventListener('security.alert', push);
     return () => es.close();
   }, [paused]);
 

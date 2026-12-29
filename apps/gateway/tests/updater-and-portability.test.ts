@@ -6,6 +6,15 @@ import { createGatewayApp } from '../src/app.ts';
 import { OmniRuntime } from '../src/runtime.ts';
 import { compareSemver, type ExecCommandFn } from '../src/updater.ts';
 
+async function authCookie(app: ReturnType<typeof createGatewayApp>): Promise<string> {
+  const res = await app.request('/api/auth/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: 'testadminpassword' }),
+  });
+  return (res.headers.get('set-cookie') ?? '').match(/omni_session=[^;]+/)?.[0] ?? '';
+}
+
 describe('@omni/gateway self-update & account portability', () => {
   it('compares semver strings accurately', () => {
     expect(compareSemver('0.2.0', '0.1.0')).toBe(1);
@@ -61,8 +70,9 @@ describe('@omni/gateway self-update & account portability', () => {
       installModeOverride: 'git',
     });
     const app = createGatewayApp(runtime);
+    const cookie = await authCookie(app);
 
-    const checkRes = await app.request('/api/admin/update/check', { method: 'POST' });
+    const checkRes = await app.request('/api/admin/update/check', { method: 'POST', headers: { Cookie: cookie } });
     expect(checkRes.status).toBe(200);
     const body = (await checkRes.json()) as {
       check: {
@@ -84,12 +94,12 @@ describe('@omni/gateway self-update & account portability', () => {
     // Dismiss v9.9.0
     const disRes = await app.request('/api/admin/update/dismiss', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ ref: 'v9.9.0' }),
     });
     expect(disRes.status).toBe(200);
 
-    const statusRes = await app.request('/api/admin/update/status');
+    const statusRes = await app.request('/api/admin/update/status', { headers: { Cookie: cookie } });
     const stBody = (await statusRes.json()) as { check: { dismissed: boolean } };
     expect(stBody.check.dismissed).toBe(true);
 
@@ -208,9 +218,10 @@ describe('@omni/gateway self-update & account portability', () => {
       installModeOverride: 'docker',
     });
     const app = createGatewayApp(runtime);
+    const cookie = await authCookie(app);
     const res = await app.request('/api/admin/update/apply', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({}),
     });
     expect(res.status).toBe(400);
@@ -222,17 +233,18 @@ describe('@omni/gateway self-update & account portability', () => {
   it('supports end-to-end portable account export -> preview -> import across two gateway instances', async () => {
     const rtA = new OmniRuntime({ dataDir: ':memory:', masterKeyEnv: 'instance-a-key', watchPlugins: false });
     const appA = createGatewayApp(rtA);
+    const cookieA = await authCookie(appA);
 
     await appA.request('/api/admin/connections', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
       body: JSON.stringify({ providerId: 'workbuddy', label: 'WorkBuddy Pro', credential: { region: 'intl', apiKey: 'wb_key_secret' } }),
     });
 
     // Rejects missing passphrase unless unencrypted=true
     const badExp = await appA.request('/api/admin/backup/export', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
       body: JSON.stringify({ scope: 'accounts' }),
     });
     expect(badExp.status).toBe(400);
@@ -240,7 +252,7 @@ describe('@omni/gateway self-update & account portability', () => {
     // Export passphrase-encrypted accounts
     const expRes = await appA.request('/api/admin/backup/export', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
       body: JSON.stringify({ scope: 'accounts', passphrase: 'strong-export-pass' }),
     });
     expect(expRes.status).toBe(200);
@@ -252,11 +264,12 @@ describe('@omni/gateway self-update & account portability', () => {
     // Import on brand-new gateway instance B with a completely different master key
     const rtB = new OmniRuntime({ dataDir: ':memory:', masterKeyEnv: 'instance-b-key', watchPlugins: false });
     const appB = createGatewayApp(rtB);
+    const cookieB = await authCookie(appB);
 
     // Preview without passphrase asks for passphrase cleanly
     const prevLocked = await appB.request('/api/admin/backup/preview', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB },
       body: JSON.stringify({ bundle: expJson.envelope }),
     });
     expect(prevLocked.status).toBe(200);
@@ -266,7 +279,7 @@ describe('@omni/gateway self-update & account portability', () => {
     // Preview with passphrase unlocks summary
     const prevOpen = await appB.request('/api/admin/backup/preview', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB },
       body: JSON.stringify({ bundle: expJson.envelope, passphrase: 'strong-export-pass' }),
     });
     expect(prevOpen.status).toBe(200);
@@ -277,7 +290,7 @@ describe('@omni/gateway self-update & account portability', () => {
     // Import into instance B
     const impRes = await appB.request('/api/admin/backup/import', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB },
       body: JSON.stringify({ bundle: expJson.envelope, passphrase: 'strong-export-pass', mode: 'skip' }),
     });
     expect(impRes.status).toBe(200);

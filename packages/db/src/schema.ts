@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   key_prefix TEXT NOT NULL,
   key_hash TEXT NOT NULL UNIQUE,
   scopes_json TEXT NOT NULL DEFAULT '["chat"]',
+  allowed_ips_json TEXT NOT NULL DEFAULT '[]',
   expires_at INTEGER,
   enabled INTEGER NOT NULL DEFAULT 1,
   last_used_at INTEGER,
@@ -138,6 +139,42 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'viewer',
+  totp_secret_enc TEXT,
+  totp_enabled INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  ip TEXT,
+  user_agent TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, revoked_at, expires_at);
+
+CREATE TABLE IF NOT EXISTS security_audit_logs (
+  id TEXT PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  actor_type TEXT NOT NULL,
+  actor_id TEXT,
+  actor_label TEXT,
+  action TEXT NOT NULL,
+  target TEXT,
+  ip TEXT,
+  status TEXT NOT NULL DEFAULT 'ok',
+  detail_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_security_audit_ts ON security_audit_logs(ts DESC);
 `;
+
+export const MIGRATION_STATEMENTS: string[] = [
+  "ALTER TABLE users ADD COLUMN totp_secret_enc TEXT",
+  "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE api_keys ADD COLUMN allowed_ips_json TEXT NOT NULL DEFAULT '[]'",
+];

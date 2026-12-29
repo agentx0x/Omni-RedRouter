@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
-import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import {
@@ -15,7 +14,32 @@ import {
   type IREvent,
   type WindowStatus,
 } from '@omni/core';
-import { signSessionToken, verifySessionToken, type BudgetRecord } from '@omni/db';
+import {
+  buildTotpUri,
+  generateTotpSecret,
+  signSessionToken,
+  verifySessionToken,
+  verifyTotpCode,
+  type BudgetRecord,
+  type UserRecord,
+} from '@omni/db';
+import {
+  classifyRequestPlane,
+  ensurePathInsideDir,
+  getRequiredRoleForAdminRoute,
+  hasRequiredRole,
+  isHostAllowed,
+  isHttpsRequest,
+  isIpAllowed,
+  isOriginAllowed,
+  resolveClientIp,
+  validateExternalUrl,
+  validatePluginId,
+  type RequestPlane,
+  type SecurityConfig,
+  type UserRole,
+} from './security.ts';
+import type { TunnelMode } from './tunnel.ts';
 import { applyMiddlewarePipeline } from '@omni/middleware';
 import {
   collectAnthropicJsonResponse,
@@ -85,9 +109,350 @@ const FreezeSchema = z.object({
   frozen: z.boolean(),
 });
 
-export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?: string; requireApiKey?: boolean } = {}) {
-  const app = new Hono();
-  app.use('*', cors());
+const SetupAuthSchema = z.object({
+  username: z.string().trim().min(2).max(32).regex(/^[a-zA-Z0-9._-]+$/, 'Username may only contain letters, digits, ., _, -'),
+  password: z.string().min(8, 'Password must be at least 8 characters').max(128),
+  setupToken: z.string().optional(),
+});
+
+const LoginAuthSchema = z.object({
+  username: z.string().trim().min(1).max(64),
+  password: z.string().min(1).max(128),
+  totpCode: z.string().trim().optional(),
+});
+
+const ChangePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(128),
+  newPassword: z.string().min(8, 'New password must be at least 8 characters').max(128),
+});
+
+const TotpVerifySchema = z.object({
+  code: z.string().trim().min(6).max(10),
+});
+
+const TotpDisableSchema = z.object({
+  password: z.string().min(1).max(128),
+  code: z.string().trim().optional(),
+});
+
+const SecurityConfigPatchSchema = z.object({
+  requireApiKey: z.boolean().optional(),
+  allowRemoteAdmin: z.boolean().optional(),
+  require2faForRemoteAdmin: z.boolean().optional(),
+  trustProxy: z.enum(['auto', 'cloudflare', 'tailscale', 'caddy', 'none']).optional(),
+  allowedHosts: z.array(z.string().trim().min(1).max(255)).max(50).optional(),
+  corsOrigins: z.array(z.string().trim().min(1).max(255)).max(50).optional(),
+  allowPrivateUrls: z.boolean().optional(),
+  maxLoginAttempts: z.number().int().min(3).max(20).optional(),
+  lockoutMinutes: z.number().int().min(1).max(120).optional(),
+});
+
+const StartTunnelSchema = z.object({
+  mode: z.enum(['cloudflare-quick', 'cloudflare-named', 'tailscale-serve', 'tailscale-funnel']),
+  port: z.number().int().min(1).max(65535).optional(),
+  cloudflareToken: z.string().trim().min(1).optional(),
+  cloudflareHostname: z.string().trim().max(255).optional(),
+  saveToken: z.boolean().optional(),
+});
+
+const CreateKeySchema = z.object({
+  label: z.string().trim().min(1).max(100),
+  endpointId: z.string().nullable().optional(),
+  scopes: z.array(z.enum(['chat', 'models', 'mcp', 'metrics', 'admin', '*'])).min(1).optional(),
+  allowedIps: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
+  expiresAt: z.number().int().positive().nullable().optional(),
+});
+
+const PatchKeySchema = z.object({
+  label: z.string().trim().min(1).max(100).optional(),
+  enabled: z.boolean().optional(),
+  scopes: z.array(z.enum(['chat', 'models', 'mcp', 'metrics', 'admin', '*'])).min(1).optional(),
+  allowedIps: z.array(z.string().trim().min(1).max(64)).max(50).optional(),
+  expiresAt: z.number().int().positive().nullable().optional(),
+});
+
+interface SessionTokenPayload {
+  sid: string;
+  id: string;
+  username: string;
+  role: UserRole;
+  exp: number;
+}
+
+interface AuthActor {
+  type: 'user' | 'apikey';
+  id: string;
+  label: string;
+  role: UserRole;
+  sessionId?: string;
+  user?: UserRecord;
+}
+
+export interface GatewayAppOptions {
+  dashboardDistDir?: string;
+  requireApiKey?: boolean;
+  requireSetupToken?: boolean;
+}
+
+export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions = {}) {
+  const app = new Hono<{ Variables: { authActor?: AuthActor; requestPlane?: RequestPlane; clientIp?: string } }>();
+
+  const parseSessionCookie = (c: import('hono').Context): { sessionId: string; user: UserRecord } | null => {
+    const cookie = c.req.header('cookie') ?? '';
+    const match = cookie.match(/(?:^|;\s*)omni_session=([^;]+)/);
+    const rawToken = match?.[1];
+    if (!rawToken) return null;
+    const payload = verifySessionToken<SessionTokenPayload>(rawToken, runtime.sessionSecret);
+    if (!payload?.sid || !payload?.id) return null;
+    const active = runtime.repos.getActiveSession(payload.sid);
+    if (!active || active.userId !== payload.id) return null;
+    const user = runtime.repos.getUserById(payload.id);
+    if (!user) return null;
+    return { sessionId: active.id, user };
+  };
+
+  const buildSessionCookieHeader = (c: import('hono').Context, token: string, maxAgeSec: number): string => {
+    const secure = isHttpsRequest(c) ? '; Secure' : '';
+    return `omni_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secure}`;
+  };
+
+  const emitSecurityAlert = (action: string, ip: string | null, detail: string) => {
+    runtime.eventBus.emit({ type: 'security.alert', ts: Date.now(), action, ip, detail });
+    void runtime.notifier.notify({ kind: 'security_alert', action, ip, detail });
+  };
+
+  const isEffectiveRequireApiKey = (plane: RequestPlane, secCfg: SecurityConfig): boolean => {
+    // Public tunnels & remote hosts ALWAYS require an API key — zero bypass!
+    if (plane !== 'loopback' || runtime.tunnel.isPublicTunnelActive()) return true;
+    if (opts.requireApiKey === true) return true;
+    if (runtime.hasSavedSecurityConfig()) return secCfg.requireApiKey;
+    if (opts.requireApiKey === false) return false;
+    return secCfg.requireApiKey;
+  };
+
+  // --- Global Defense-in-Depth Middleware (Headers, Host Guard, Strict CORS, Body Limits, Split-Plane) ---
+  app.use('*', async (c, next) => {
+    const secCfg = runtime.getSecurityConfig();
+    const tunnelInfo = runtime.tunnel.getActiveInfo();
+    const clientIp = resolveClientIp(c, secCfg.trustProxy);
+    const plane = classifyRequestPlane(c, secCfg, tunnelInfo);
+    c.set('clientIp', clientIp);
+    c.set('requestPlane', plane);
+
+    // Baseline security headers on every response
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+    // 1. DNS Rebinding / Host Header Guard
+    const hostHeader = c.req.header('host');
+    if (!isHostAllowed(hostHeader, secCfg, tunnelInfo)) {
+      runtime.repos.recordAuditLog({
+        actorType: 'anonymous',
+        action: 'access.denied',
+        target: c.req.path,
+        ip: clientIp,
+        status: 'denied',
+        detail: { reason: 'host_not_allowed', host: hostHeader ?? '' },
+      });
+      return c.json({ error: 'Host header is not allowed', code: 'HOST_NOT_ALLOWED' }, 421);
+    }
+
+    // 2. Strict CORS
+    const origin = c.req.header('origin');
+    const originOk = isOriginAllowed(origin, hostHeader, secCfg, tunnelInfo);
+    if (origin && originOk) {
+      c.header('Access-Control-Allow-Origin', origin);
+      c.header('Vary', 'Origin');
+      c.header('Access-Control-Allow-Credentials', 'true');
+      c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      c.header(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, x-omni-session-id, x-omni-savers, x-omni-cache, x-omni-playground'
+      );
+    }
+    if (c.req.method === 'OPTIONS') {
+      return origin && !originOk ? c.json({ error: 'CORS origin denied' }, 403) : c.body(null, 204);
+    }
+    if (origin && !originOk && (c.req.path.startsWith('/api/admin') || c.req.path.startsWith('/api/auth'))) {
+      runtime.repos.recordAuditLog({
+        actorType: 'anonymous',
+        action: 'access.denied',
+        target: c.req.path,
+        ip: clientIp,
+        status: 'denied',
+        detail: { reason: 'cors_origin_denied', origin },
+      });
+      return c.json({ error: 'Cross-origin request blocked', code: 'CORS_DENIED' }, 403);
+    }
+
+    // 3. Body Size Limits (DoS protection)
+    const contentLengthRaw = c.req.header('content-length');
+    if (contentLengthRaw) {
+      const len = Number(contentLengthRaw);
+      const reqPath = c.req.path;
+      const limitBytes = reqPath.startsWith('/api/admin/backup')
+        ? 10 * 1024 * 1024
+        : reqPath.startsWith('/v1') || reqPath.startsWith('/e/') || reqPath.startsWith('/v1beta')
+          ? 16 * 1024 * 1024
+          : 2 * 1024 * 1024;
+      if (Number.isFinite(len) && len > limitBytes) {
+        return c.json({ error: 'Request payload exceeds size limit', code: 'PAYLOAD_TOO_LARGE' }, 413);
+      }
+    }
+
+    // 4. Split-Plane Tunnel Guard: Public tunnels expose ONLY API proxy routes unless remote admin is explicitly enabled
+    if (plane === 'public-tunnel' && !secCfg.allowRemoteAdmin) {
+      const p = c.req.path;
+      const isPublicApiPath =
+        p === '/api/health' ||
+        p === '/v1' ||
+        p.startsWith('/v1/') ||
+        p.startsWith('/e/') ||
+        p.startsWith('/v1beta/');
+      if (!isPublicApiPath) {
+        if (p.startsWith('/api/') || p === '/mcp' || p === '/metrics') {
+          runtime.repos.recordAuditLog({
+            actorType: 'anonymous',
+            action: 'access.denied',
+            target: p,
+            ip: clientIp,
+            status: 'denied',
+            detail: { reason: 'remote_admin_disabled', plane },
+          });
+        }
+        return c.json(
+          {
+            error:
+              'Admin dashboard and control routes are disabled over public tunnels. Access Dashboard locally or via Tailscale Serve.',
+            code: 'REMOTE_ADMIN_DISABLED',
+          },
+          403
+        );
+      }
+    }
+
+    await next();
+  });
+
+  // --- Default-Deny Admin Auth + CSRF + RBAC Middleware ---
+  app.use('/api/admin/*', async (c, next) => {
+    const secCfg = runtime.getSecurityConfig();
+    const tunnelInfo = runtime.tunnel.getActiveInfo();
+    const clientIp = c.get('clientIp') ?? '127.0.0.1';
+    const plane = c.get('requestPlane') ?? 'loopback';
+
+    // CSRF protection for mutating requests
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method.toUpperCase())) {
+      const secFetchSite = c.req.header('sec-fetch-site')?.toLowerCase();
+      if (secFetchSite === 'cross-site') {
+        runtime.repos.recordAuditLog({
+          actorType: 'anonymous',
+          action: 'access.denied',
+          target: c.req.path,
+          ip: clientIp,
+          status: 'denied',
+          detail: { reason: 'csrf_cross_site' },
+        });
+        return c.json({ error: 'Cross-site mutation blocked (CSRF protection)', code: 'CSRF_BLOCKED' }, 403);
+      }
+      const origin = c.req.header('origin');
+      if (origin && !isOriginAllowed(origin, c.req.header('host'), secCfg, tunnelInfo)) {
+        return c.json({ error: 'Origin mismatch (CSRF protection)', code: 'CSRF_BLOCKED' }, 403);
+      }
+    }
+
+    // Resolve actor via revocable Session Cookie OR Admin-scoped Bearer API Key
+    let actor: AuthActor | null = null;
+    const session = parseSessionCookie(c);
+    if (session) {
+      actor = {
+        type: 'user',
+        id: session.user.id,
+        label: session.user.username,
+        role: session.user.role,
+        sessionId: session.sessionId,
+        user: session.user,
+      };
+    } else {
+      const authHeader = c.req.header('authorization');
+      const rawKey = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+      if (rawKey) {
+        const flood = runtime.bruteForce.checkApiKeyFlood(clientIp);
+        if (!flood.allowed) {
+          c.header('Retry-After', String(flood.retryAfterSec));
+          return c.json({ error: 'Too many invalid key attempts. Try again later.', code: 'RATE_LIMITED' }, 429);
+        }
+        const verified = runtime.repos.verifyApiKey(rawKey);
+        if (!verified) {
+          runtime.bruteForce.recordInvalidApiKey(clientIp);
+          return c.json({ error: 'Invalid API key', code: 'AUTH_REQUIRED' }, 401);
+        }
+        if (!isIpAllowed(clientIp, verified.allowedIps)) {
+          return c.json({ error: 'Client IP is not permitted for this API key', code: 'IP_DENIED' }, 403);
+        }
+        if (verified.scopes.includes('admin') || verified.scopes.includes('*')) {
+          actor = { type: 'apikey', id: verified.id, label: verified.label, role: 'admin' };
+        }
+      }
+    }
+
+    if (!actor) {
+      const needsSetup = runtime.repos.countUsers() === 0;
+      return c.json(
+        {
+          error: needsSetup ? 'Admin setup required before accessing control API' : 'Authentication required',
+          code: needsSetup ? 'SETUP_REQUIRED' : 'AUTH_REQUIRED',
+        },
+        401
+      );
+    }
+
+    // Enforce 2FA for remote admin sessions over public tunnels
+    if (
+      plane === 'public-tunnel' &&
+      secCfg.allowRemoteAdmin &&
+      secCfg.require2faForRemoteAdmin &&
+      actor.type === 'user' &&
+      !actor.user?.totpEnabled
+    ) {
+      return c.json(
+        {
+          error: 'TOTP 2FA must be enabled on your account before managing Omni-RedRouter over a public tunnel',
+          code: 'TOTP_REQUIRED',
+        },
+        403
+      );
+    }
+
+    // RBAC Check
+    const requiredRole = getRequiredRoleForAdminRoute(c.req.method, c.req.path);
+    if (!hasRequiredRole(actor.role, requiredRole)) {
+      runtime.repos.recordAuditLog({
+        actorType: actor.type,
+        actorId: actor.id,
+        actorLabel: actor.label,
+        action: 'access.denied',
+        target: `${c.req.method} ${c.req.path}`,
+        ip: clientIp,
+        status: 'denied',
+        detail: { requiredRole, currentRole: actor.role },
+      });
+      return c.json(
+        {
+          error: `Requires "${requiredRole}" role (your role: "${actor.role}")`,
+          code: 'FORBIDDEN',
+          requiredRole,
+          currentRole: actor.role,
+        },
+        403
+      );
+    }
+
+    c.set('authActor', actor);
+    await next();
+  });
 
   const buildEnrichedBudgets = (now = Date.now()) => {
     const allConns = runtime.repos.listConnections();
@@ -314,6 +679,11 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
 
   // --- Health ---
   app.get('/api/health', (c) => {
+    const plane = c.get('requestPlane') ?? 'loopback';
+    if (plane === 'public-tunnel') {
+      // Minimal probe response over public tunnels — never leak memory/version/account counts
+      return c.json({ status: 'ok' });
+    }
     const mem = process.memoryUsage();
     return c.json({
       status: 'ok',
@@ -327,22 +697,111 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     });
   });
 
-  // --- Proxy Helper ---
-  const authenticateProxy = (authHeader: string | undefined, xApiKey: string | undefined, endpointId: string) => {
+  // --- Proxy Helper (Zero-Bypass Auth + Scope + IP + Flood Guard) ---
+  const authenticateProxy = (
+    c: import('hono').Context,
+    endpointId: string | null,
+    requiredScope: 'chat' | 'models' | 'mcp' | 'metrics' = 'chat'
+  ): { ok: true; apiKeyId?: string } | { ok: false; status: 401 | 403 | 429; error: string; retryAfterSec?: number } => {
+    const secCfg = runtime.getSecurityConfig();
+    const plane = c.get('requestPlane') ?? 'loopback';
+    const clientIp = c.get('clientIp') ?? '127.0.0.1';
+
+    const flood = runtime.bruteForce.checkApiKeyFlood(clientIp);
+    if (!flood.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many invalid API key attempts. Temporarily blocked.',
+        retryAfterSec: flood.retryAfterSec,
+      };
+    }
+
+    const authHeader = c.req.header('authorization');
+    const xApiKey = c.req.header('x-api-key') ?? c.req.header('x-goog-api-key');
     const raw = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : xApiKey?.trim();
-    if (!raw) {
-      if (opts.requireApiKey) return { ok: false as const, error: 'Missing API key' };
-      return { ok: true as const, apiKeyId: undefined };
+
+    if (raw) {
+      const verified = runtime.repos.verifyApiKey(raw);
+      if (!verified) {
+        const rec = runtime.bruteForce.recordInvalidApiKey(clientIp);
+        runtime.repos.recordAuditLog({
+          actorType: 'anonymous',
+          action: 'apikey.invalid',
+          target: c.req.path,
+          ip: clientIp,
+          status: 'denied',
+          detail: { locked: rec.locked },
+        });
+        if (rec.locked) {
+          emitSecurityAlert('apikey.flood_locked', clientIp, 'IP blocked after 20 invalid API key attempts');
+        }
+        return { ok: false, status: 401, error: 'Invalid or expired API key' };
+      }
+      if (verified.endpointId && endpointId && verified.endpointId !== endpointId) {
+        return { ok: false, status: 403, error: 'API key is not scoped to this endpoint' };
+      }
+      const allowedScope =
+        verified.scopes.includes('*') ||
+        verified.scopes.includes('admin') ||
+        verified.scopes.includes(requiredScope) ||
+        (requiredScope === 'models' && verified.scopes.includes('chat'));
+      if (!allowedScope) {
+        return { ok: false, status: 403, error: `API key lacks required "${requiredScope}" scope` };
+      }
+      if (!isIpAllowed(clientIp, verified.allowedIps)) {
+        runtime.repos.recordAuditLog({
+          actorType: 'apikey',
+          actorId: verified.id,
+          actorLabel: verified.label,
+          action: 'apikey.ip_denied',
+          target: c.req.path,
+          ip: clientIp,
+          status: 'denied',
+        });
+        return { ok: false, status: 403, error: 'Client IP is not permitted for this API key' };
+      }
+      return { ok: true, apiKeyId: verified.id };
     }
-    const verified = runtime.repos.verifyApiKey(raw);
-    if (!verified) {
-      if (opts.requireApiKey) return { ok: false as const, error: 'Invalid API key' };
-      return { ok: true as const, apiKeyId: undefined };
+
+    // Allow authenticated Dashboard users on same-origin requests (e.g. Playground, Ping MCP, Metrics preview)
+    const secFetchSite = c.req.header('sec-fetch-site')?.toLowerCase();
+    if (secFetchSite !== 'cross-site' && (plane !== 'public-tunnel' || secCfg.allowRemoteAdmin)) {
+      const session = parseSessionCookie(c);
+      if (session) {
+        if (requiredScope === 'metrics' || session.user.role === 'admin' || session.user.role === 'operator') {
+          return { ok: true, apiKeyId: undefined };
+        }
+      }
     }
-    if (verified.endpointId && verified.endpointId !== endpointId) {
-      return { ok: false as const, error: 'API key is not scoped to this endpoint' };
+
+    // Strict ops surfaces (/mcp, /metrics) ALWAYS require auth
+    if (requiredScope === 'mcp' || requiredScope === 'metrics') {
+      return { ok: false, status: 401, error: `Authentication required for ${requiredScope} endpoint` };
     }
-    return { ok: true as const, apiKeyId: verified.id };
+
+    if (isEffectiveRequireApiKey(plane, secCfg)) {
+      return { ok: false, status: 401, error: 'Missing API key' };
+    }
+    return { ok: true, apiKeyId: undefined };
+  };
+
+  const checkEndpointAccess = (
+    ep: ReturnType<typeof runtime.repos.getEndpointBySlug>,
+    reqModel: string
+  ): { ok: true } | { ok: false; error: string; type: string } => {
+    if (!ep) return { ok: false, error: 'Endpoint not found', type: 'endpoint_not_found' };
+    if (ep.enabled === false) {
+      return { ok: false, error: `Endpoint "${ep.slug}" is currently disabled`, type: 'endpoint_disabled' };
+    }
+    if (reqModel && ep.allowedModels.length > 0 && !ep.allowedModels.includes(reqModel)) {
+      return {
+        ok: false,
+        error: `Model "${reqModel}" is not in allowedModels for endpoint "${ep.slug}"`,
+        type: 'model_not_allowed',
+      };
+    }
+    return { ok: true };
   };
 
   const handleOpenAIChat = async (c: import('hono').Context, slug: string) => {
@@ -356,13 +815,18 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     if (ep.surfaces && ep.surfaces.openai === false) {
       return c.json({ error: { message: `OpenAI Chat surface is disabled on endpoint "${ep.slug}"`, type: 'surface_disabled' } }, 403);
     }
-    const auth = authenticateProxy(c.req.header('authorization'), c.req.header('x-api-key'), ep.id);
-    if (!auth.ok) return c.json({ error: { message: auth.error, type: 'auth_error' } }, 401);
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: { message: auth.error, type: 'auth_error' } }, auth.status);
+    }
 
     const body = (await c.req.json()) as Record<string, unknown>;
     const bypass =
       c.req.header('x-omni-savers') === 'off' || c.req.header('x-9router-token-saver') === 'off';
     const reqModel = String(body.model || ep.defaultModel || '');
+    const epCheck = checkEndpointAccess(ep, reqModel);
+    if (!epCheck.ok) return c.json({ error: { message: epCheck.error, type: epCheck.type } }, 403);
     let irReq = decodeOpenAIChatRequest({ ...body, model: reqModel }, {
       endpointId: ep.id,
       apiKeyId: auth.apiKeyId,
@@ -509,13 +973,18 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     if (ep.surfaces && ep.surfaces.anthropic === false) {
       return c.json({ type: 'error', error: { type: 'permission_error', message: `Anthropic Messages surface is disabled on endpoint "${ep.slug}"` } }, 403);
     }
-    const auth = authenticateProxy(c.req.header('authorization'), c.req.header('x-api-key'), ep.id);
-    if (!auth.ok) return c.json({ type: 'error', error: { type: 'authentication_error', message: auth.error } }, 401);
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ type: 'error', error: { type: 'authentication_error', message: auth.error } }, auth.status);
+    }
 
     const body = (await c.req.json()) as Record<string, unknown>;
     const bypass =
       c.req.header('x-omni-savers') === 'off' || c.req.header('x-9router-token-saver') === 'off';
     const reqModel = String(body.model || ep.defaultModel || '');
+    const epCheck = checkEndpointAccess(ep, reqModel);
+    if (!epCheck.ok) return c.json({ type: 'error', error: { type: 'permission_error', message: epCheck.error } }, 403);
     let irReq = decodeAnthropicMessagesRequest({ ...body, model: reqModel }, {
       endpointId: ep.id,
       apiKeyId: auth.apiKeyId,
@@ -638,7 +1107,16 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     });
   };
 
-  const handleListModels = (c: import('hono').Context) => {
+  const handleListModels = (c: import('hono').Context, slug = 'default') => {
+    const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    const auth = authenticateProxy(c, ep.id, 'models');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: { message: auth.error, type: 'auth_error' } }, auth.status);
+    }
+    if (ep.enabled === false) {
+      return c.json({ error: { message: `Endpoint "${ep.slug}" is disabled`, type: 'endpoint_disabled' } }, 403);
+    }
     const models: Array<{ id: string; object: string; owned_by: string }> = [];
     for (const combo of runtime.repos.listCombos()) {
       if (combo.enabled) {
@@ -650,28 +1128,33 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
         models.push({ id: `${entry.module.manifest.id}/${m.id}`, object: 'model', owned_by: entry.module.manifest.id });
       }
     }
-    return c.json({ object: 'list', data: models });
+    const filtered = ep.allowedModels.length > 0 ? models.filter((m) => ep.allowedModels.includes(m.id)) : models;
+    return c.json({ object: 'list', data: filtered });
+  };
+
+  const handleCountTokens = async (c: import('hono').Context, slug: string) => {
+    const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ type: 'error', error: { type: 'authentication_error', message: auth.error } }, auth.status);
+    }
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const ir = decodeAnthropicMessagesRequest(body);
+    return c.json({ input_tokens: estimateInputTokens(ir) });
   };
 
   // Default /v1/* routes
   app.post('/v1/chat/completions', (c) => handleOpenAIChat(c, 'default'));
   app.post('/v1/messages', (c) => handleAnthropicMessages(c, 'default'));
-  app.post('/v1/messages/count_tokens', async (c) => {
-    const body = (await c.req.json()) as Record<string, unknown>;
-    const ir = decodeAnthropicMessagesRequest(body);
-    return c.json({ input_tokens: estimateInputTokens(ir) });
-  });
-  app.get('/v1/models', handleListModels);
+  app.post('/v1/messages/count_tokens', (c) => handleCountTokens(c, 'default'));
+  app.get('/v1/models', (c) => handleListModels(c, 'default'));
 
   // Custom Endpoint /e/:slug/v1/* routes
   app.post('/e/:slug/v1/chat/completions', (c) => handleOpenAIChat(c, c.req.param('slug')));
   app.post('/e/:slug/v1/messages', (c) => handleAnthropicMessages(c, c.req.param('slug')));
-  app.post('/e/:slug/v1/messages/count_tokens', async (c) => {
-    const body = (await c.req.json()) as Record<string, unknown>;
-    const ir = decodeAnthropicMessagesRequest(body);
-    return c.json({ input_tokens: estimateInputTokens(ir) });
-  });
-  app.get('/e/:slug/v1/models', handleListModels);
+  app.post('/e/:slug/v1/messages/count_tokens', (c) => handleCountTokens(c, c.req.param('slug')));
+  app.get('/e/:slug/v1/models', (c) => handleListModels(c, c.req.param('slug')));
 
   // --- OpenAI Responses Surface (/v1/responses & /e/:slug/v1/responses) ---
   const handleResponses = async (c: import('hono').Context, slug: string) => {
@@ -685,10 +1168,15 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     if (ep.surfaces && ep.surfaces.responses === false && ep.slug !== 'default') {
       return c.json({ error: { message: `OpenAI Responses surface is disabled on endpoint "${ep.slug}"`, type: 'surface_disabled' } }, 403);
     }
-    const auth = authenticateProxy(c.req.header('authorization'), c.req.header('x-api-key'), ep.id);
-    if (!auth.ok) return c.json({ error: { message: auth.error, type: 'auth_error' } }, 401);
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: { message: auth.error, type: 'auth_error' } }, auth.status);
+    }
     const body = (await c.req.json()) as Record<string, unknown>;
     const reqModel = String(body.model || ep.defaultModel || '');
+    const epCheck = checkEndpointAccess(ep, reqModel);
+    if (!epCheck.ok) return c.json({ error: { message: epCheck.error, type: epCheck.type } }, 403);
     const mw = applyMiddlewarePipeline(
       decodeOpenAIResponsesRequest({ ...body, model: reqModel }, { endpointId: ep.id, apiKeyId: auth.apiKeyId }),
       ep.middleware
@@ -738,27 +1226,45 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   app.post('/v1/responses', (c) => handleResponses(c, 'default'));
   app.post('/e/:slug/v1/responses', (c) => handleResponses(c, c.req.param('slug')));
 
-  // --- Google Gemini v1beta Surface (/v1beta/models/:modelAction) ---
-  app.post('/v1beta/models/:modelAction', async (c) => {
+  // --- Google Gemini v1beta Surface (/v1beta/models/:modelAction & /e/:slug/v1beta/models/:modelAction) ---
+  const handleGemini = async (c: import('hono').Context, slug: string) => {
     if (runtime.isGlobalFrozen()) {
       return c.json(
         { error: { message: 'Traffic is paused by Global Emergency Freeze in Token Limits.', status: 'UNAVAILABLE' } },
         503
       );
     }
-    const raw = c.req.param('modelAction');
+    const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    if (ep.surfaces && ep.surfaces.gemini === false && ep.slug !== 'default') {
+      return c.json(
+        { error: { message: `Gemini surface is disabled on endpoint "${ep.slug}"`, status: 'PERMISSION_DENIED' } },
+        403
+      );
+    }
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: { message: auth.error, status: 'UNAUTHENTICATED' } }, auth.status);
+    }
+    const raw = c.req.param('modelAction') ?? '';
     const [modelPart = '', action = 'generateContent'] = raw.split(':');
     const isStream = action === 'streamGenerateContent';
     const body = (await c.req.json()) as Record<string, unknown>;
-    const ep = runtime.repos.getEndpointBySlug('default')!;
-    const irReq = decodeGeminiRequest(modelPart || ep.defaultModel, body, isStream, { endpointId: ep.id });
+    const reqModel = modelPart || ep.defaultModel;
+    const epCheck = checkEndpointAccess(ep, reqModel);
+    if (!epCheck.ok) {
+      return c.json({ error: { message: epCheck.error, status: 'PERMISSION_DENIED' } }, 403);
+    }
+    const irReq = decodeGeminiRequest(reqModel, body, isStream, { endpointId: ep.id, apiKeyId: auth.apiKeyId });
     const plan = runtime.planner.buildPlan({
       requestedModel: irReq.model,
       connections: runtime.repos.listConnections(),
       combos: runtime.repos.listCombos(),
+      aliases: ep.aliases,
       registry: runtime.registry,
       budget: runtime.budget,
       breakers: runtime.breakers,
+      apiKeyId: auth.apiKeyId,
       endpointId: ep.id,
     });
     const events = executePlan({
@@ -790,10 +1296,17 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       }),
       { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' } }
     );
-  });
+  };
+  app.post('/v1beta/models/:modelAction', (c) => handleGemini(c, 'default'));
+  app.post('/e/:slug/v1beta/models/:modelAction', (c) => handleGemini(c, c.req.param('slug')));
 
-  // --- Prometheus /metrics ---
+  // --- Prometheus /metrics (Auth-protected) ---
   app.get('/metrics', (c) => {
+    const auth = authenticateProxy(c, null, 'metrics');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: auth.error }, auth.status);
+    }
     const now = Date.now();
     const stats = runtime.repos.getOverviewStats(now - 24 * 3600_000);
     const mem = process.memoryUsage();
@@ -835,51 +1348,507 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   });
 
   app.post('/api/admin/alerts', async (c) => {
-    const { channels } = (await c.req.json()) as { channels: unknown[] };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      channels?: Array<{ id?: string; type?: string; url?: string; chatId?: string; enabled?: boolean }>;
+    };
+    const channels = Array.isArray(body.channels) ? body.channels : [];
+    const secCfg = runtime.getSecurityConfig();
+    for (const ch of channels) {
+      if (!ch || typeof ch.url !== 'string' || !ch.url.trim()) {
+        return c.json({ error: 'Every alert channel requires a valid URL' }, 400);
+      }
+      const check = await validateExternalUrl(ch.url, { allowPrivate: secCfg.allowPrivateUrls });
+      if (!check.ok) {
+        return c.json({ error: `Webhook URL rejected: ${check.error}` }, 400);
+      }
+    }
     runtime.repos.setSetting('alert_channels', channels);
     runtime.syncAlertsFromDb();
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'alerts.update',
+      ip: c.get('clientIp'),
+      detail: { count: channels.length },
+    });
     return c.json({ ok: true, count: channels.length });
   });
 
-  // --- Auth & Multi-User RBAC ---
+  // --- Auth, Revocable Sessions & Pure-Node TOTP 2FA ---
   app.get('/api/auth/status', (c) => {
     const totalUsers = runtime.repos.countUsers();
-    const cookie = c.req.header('cookie') ?? '';
-    const match = cookie.match(/omni_session=([^;]+)/);
-    const session = match?.[1] ? verifySessionToken<{ id: string; username: string; role: string }>(match[1], runtime.sessionSecret) : null;
-    return c.json({ needsSetup: totalUsers === 0, authenticated: Boolean(session), user: session });
+    const session = parseSessionCookie(c);
+    const plane = c.get('requestPlane') ?? 'loopback';
+    const secCfg = runtime.getSecurityConfig();
+    const setupTokenRequired =
+      totalUsers === 0 &&
+      (plane !== 'loopback' || opts.requireSetupToken === true || Boolean(process.env.OMNI_SETUP_TOKEN));
+    return c.json({
+      needsSetup: totalUsers === 0,
+      authenticated: Boolean(session),
+      user: session?.user ?? null,
+      setupTokenRequired,
+      plane,
+      tunnelActive: runtime.tunnel.getActiveInfo().running,
+      tunnelPublic: runtime.tunnel.isPublicTunnelActive(),
+      allowRemoteAdmin: secCfg.allowRemoteAdmin,
+    });
   });
 
   app.post('/api/auth/setup', async (c) => {
-    if (runtime.repos.countUsers() > 0) return c.json({ error: 'Setup already completed' }, 400);
-    const { username, password } = (await c.req.json()) as { username: string; password: string };
-    if (!username || !password || password.length < 6) return c.json({ error: 'Password must be at least 6 chars' }, 400);
-    const user = runtime.repos.createUser({ username, password, role: 'admin' });
-    const token = signSessionToken({ ...user, exp: Date.now() + 7 * 86400_000 }, runtime.sessionSecret);
-    c.header('Set-Cookie', `omni_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`);
+    if (runtime.repos.countUsers() > 0) return c.json({ error: 'Setup already completed' }, 403);
+    const parsed = SetupAuthSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    const plane = c.get('requestPlane') ?? 'loopback';
+    const clientIp = c.get('clientIp') ?? '127.0.0.1';
+    const mustVerifyToken =
+      plane !== 'loopback' || opts.requireSetupToken === true || Boolean(process.env.OMNI_SETUP_TOKEN);
+    if (mustVerifyToken) {
+      const provided = Buffer.from(parsed.data.setupToken?.trim() ?? '', 'utf8');
+      const expected = Buffer.from(runtime.setupToken ?? '', 'utf8');
+      const valid =
+        expected.length > 0 &&
+        provided.length === expected.length &&
+        crypto.timingSafeEqual(provided, expected);
+      if (!valid) {
+        runtime.repos.recordAuditLog({
+          actorType: 'anonymous',
+          action: 'auth.setup.denied',
+          ip: clientIp,
+          status: 'denied',
+          detail: { reason: 'invalid_setup_token' },
+        });
+        return c.json({ error: 'Valid one-time setup token from gateway console is required' }, 403);
+      }
+    }
+
+    const user = runtime.repos.createUser({
+      username: parsed.data.username,
+      password: parsed.data.password,
+      role: 'admin',
+    });
+    runtime.setupToken = null;
+    const session = runtime.repos.createSession({
+      userId: user.id,
+      ip: clientIp,
+      userAgent: c.req.header('user-agent'),
+    });
+    const token = signSessionToken(
+      { sid: session.id, id: user.id, username: user.username, role: user.role, exp: session.expiresAt },
+      runtime.sessionSecret
+    );
+    c.header('Set-Cookie', buildSessionCookieHeader(c, token, 604800));
+    runtime.repos.recordAuditLog({
+      actorType: 'user',
+      actorId: user.id,
+      actorLabel: user.username,
+      action: 'auth.setup',
+      ip: clientIp,
+    });
     return c.json({ ok: true, user }, 201);
   });
 
   app.post('/api/auth/login', async (c) => {
-    const { username, password } = (await c.req.json()) as { username: string; password: string };
+    const parsed = LoginAuthSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Username and password are required' }, 400);
+    const { username, password, totpCode } = parsed.data;
+    const clientIp = c.get('clientIp') ?? '127.0.0.1';
+    const plane = c.get('requestPlane') ?? 'loopback';
+    const secCfg = runtime.getSecurityConfig();
+
+    const bfCheck = runtime.bruteForce.checkLogin(clientIp, username);
+    if (!bfCheck.allowed) {
+      c.header('Retry-After', String(bfCheck.retryAfterSec));
+      return c.json(
+        {
+          error: `Account login temporarily locked after repeated failures. Retry in ${bfCheck.retryAfterSec}s.`,
+          code: 'LOCKED_OUT',
+          retryAfterSec: bfCheck.retryAfterSec,
+        },
+        429
+      );
+    }
+
     const user = runtime.repos.verifyUserLogin(username, password);
-    if (!user) return c.json({ error: 'Invalid credentials' }, 401);
-    const token = signSessionToken({ ...user, exp: Date.now() + 7 * 86400_000 }, runtime.sessionSecret);
-    c.header('Set-Cookie', `omni_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`);
+    if (!user) {
+      const fail = runtime.bruteForce.recordLoginFailure(clientIp, username, {
+        maxAttempts: secCfg.maxLoginAttempts,
+        lockoutMinutes: secCfg.lockoutMinutes,
+      });
+      runtime.repos.recordAuditLog({
+        actorType: 'anonymous',
+        actorLabel: username,
+        action: 'auth.login.fail',
+        ip: clientIp,
+        status: 'denied',
+        detail: { attempts: fail.attempts, locked: fail.locked },
+      });
+      if (fail.locked) {
+        emitSecurityAlert(
+          'auth.login.locked',
+          clientIp,
+          `Login locked for "${username}" after ${fail.attempts} failed attempts`
+        );
+      }
+      return c.json({ error: 'Invalid credentials', code: 'INVALID_CREDENTIALS' }, 401);
+    }
+
+    if (user.totpEnabled) {
+      const secret = runtime.repos.getUserTotpSecret(user.id);
+      if (!totpCode) {
+        return c.json({ error: 'Two-factor authentication code required', code: 'TOTP_REQUIRED', totpRequired: true }, 401);
+      }
+      if (!secret || !verifyTotpCode(secret, totpCode)) {
+        const fail = runtime.bruteForce.recordLoginFailure(clientIp, username, {
+          maxAttempts: secCfg.maxLoginAttempts,
+          lockoutMinutes: secCfg.lockoutMinutes,
+        });
+        runtime.repos.recordAuditLog({
+          actorType: 'user',
+          actorId: user.id,
+          actorLabel: user.username,
+          action: 'auth.2fa.fail',
+          ip: clientIp,
+          status: 'denied',
+          detail: { attempts: fail.attempts, locked: fail.locked },
+        });
+        return c.json({ error: 'Invalid 2FA code', code: 'INVALID_TOTP', totpRequired: true }, 401);
+      }
+    } else if (plane === 'public-tunnel' && secCfg.allowRemoteAdmin && secCfg.require2faForRemoteAdmin) {
+      return c.json(
+        {
+          error: 'Enable TOTP 2FA locally before logging in over a public tunnel',
+          code: 'TOTP_REQUIRED',
+        },
+        403
+      );
+    }
+
+    runtime.bruteForce.clearLoginFailures(clientIp, username);
+    const session = runtime.repos.createSession({
+      userId: user.id,
+      ip: clientIp,
+      userAgent: c.req.header('user-agent'),
+    });
+    const token = signSessionToken(
+      { sid: session.id, id: user.id, username: user.username, role: user.role, exp: session.expiresAt },
+      runtime.sessionSecret
+    );
+    c.header('Set-Cookie', buildSessionCookieHeader(c, token, 604800));
+    runtime.repos.recordAuditLog({
+      actorType: 'user',
+      actorId: user.id,
+      actorLabel: user.username,
+      action: 'auth.login.ok',
+      ip: clientIp,
+      detail: { plane, totp: user.totpEnabled },
+    });
     return c.json({ ok: true, user });
   });
 
   app.post('/api/auth/logout', (c) => {
-    c.header('Set-Cookie', 'omni_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+    const session = parseSessionCookie(c);
+    if (session) {
+      runtime.repos.revokeSession(session.sessionId);
+      runtime.repos.recordAuditLog({
+        actorType: 'user',
+        actorId: session.user.id,
+        actorLabel: session.user.username,
+        action: 'auth.logout',
+        ip: c.get('clientIp'),
+      });
+    }
+    c.header('Set-Cookie', buildSessionCookieHeader(c, '', 0));
     return c.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout-all', (c) => {
+    const session = parseSessionCookie(c);
+    if (!session) return c.json({ error: 'Authentication required' }, 401);
+    const revoked = runtime.repos.revokeAllUserSessions(session.user.id);
+    runtime.repos.recordAuditLog({
+      actorType: 'user',
+      actorId: session.user.id,
+      actorLabel: session.user.username,
+      action: 'auth.logout_all',
+      ip: c.get('clientIp'),
+      detail: { revoked },
+    });
+    c.header('Set-Cookie', buildSessionCookieHeader(c, '', 0));
+    return c.json({ ok: true, revoked });
+  });
+
+  app.post('/api/auth/change-password', async (c) => {
+    const session = parseSessionCookie(c);
+    if (!session) return c.json({ error: 'Authentication required' }, 401);
+    const parsed = ChangePasswordSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    const verified = runtime.repos.verifyUserLogin(session.user.username, parsed.data.currentPassword);
+    if (!verified) return c.json({ error: 'Current password is incorrect' }, 401);
+    runtime.repos.updateUserPassword(session.user.id, parsed.data.newPassword);
+    const newSession = runtime.repos.createSession({
+      userId: session.user.id,
+      ip: c.get('clientIp'),
+      userAgent: c.req.header('user-agent'),
+    });
+    const token = signSessionToken(
+      { sid: newSession.id, id: session.user.id, username: session.user.username, role: session.user.role, exp: newSession.expiresAt },
+      runtime.sessionSecret
+    );
+    c.header('Set-Cookie', buildSessionCookieHeader(c, token, 604800));
+    runtime.repos.recordAuditLog({
+      actorType: 'user',
+      actorId: session.user.id,
+      actorLabel: session.user.username,
+      action: 'auth.password.change',
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/auth/2fa/enroll', (c) => {
+    const session = parseSessionCookie(c);
+    if (!session) return c.json({ error: 'Authentication required' }, 401);
+    const secret = generateTotpSecret();
+    runtime.repos.setUserTotp(session.user.id, secret, false);
+    const uri = buildTotpUri({ secret, username: session.user.username });
+    return c.json({ ok: true, secret, uri });
+  });
+
+  app.post('/api/auth/2fa/verify', async (c) => {
+    const session = parseSessionCookie(c);
+    if (!session) return c.json({ error: 'Authentication required' }, 401);
+    const parsed = TotpVerifySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Enter a valid 6-digit code' }, 400);
+    const secret = runtime.repos.getUserTotpSecret(session.user.id);
+    if (!secret) return c.json({ error: 'Start 2FA enrollment first' }, 400);
+    if (!verifyTotpCode(secret, parsed.data.code)) {
+      return c.json({ error: 'Invalid verification code' }, 400);
+    }
+    runtime.repos.setUserTotp(session.user.id, secret, true);
+    runtime.repos.recordAuditLog({
+      actorType: 'user',
+      actorId: session.user.id,
+      actorLabel: session.user.username,
+      action: 'auth.2fa.enable',
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok: true, totpEnabled: true });
+  });
+
+  app.post('/api/auth/2fa/disable', async (c) => {
+    const session = parseSessionCookie(c);
+    if (!session) return c.json({ error: 'Authentication required' }, 401);
+    const parsed = TotpDisableSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Password is required to disable 2FA' }, 400);
+    const verified = runtime.repos.verifyUserLogin(session.user.username, parsed.data.password);
+    if (!verified) return c.json({ error: 'Incorrect password' }, 401);
+    const secret = runtime.repos.getUserTotpSecret(session.user.id);
+    if (verified.totpEnabled && secret && parsed.data.code && !verifyTotpCode(secret, parsed.data.code)) {
+      return c.json({ error: 'Invalid 2FA code' }, 401);
+    }
+    runtime.repos.setUserTotp(session.user.id, null, false);
+    runtime.repos.recordAuditLog({
+      actorType: 'user',
+      actorId: session.user.id,
+      actorLabel: session.user.username,
+      action: 'auth.2fa.disable',
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok: true, totpEnabled: false });
   });
 
   app.get('/api/admin/users', (c) => c.json({ users: runtime.repos.listUsers() }));
   app.post('/api/admin/users', async (c) => {
-    const body = (await c.req.json()) as { username: string; password: string; role: 'admin' | 'operator' | 'viewer' };
-    return c.json({ user: runtime.repos.createUser(body) }, 201);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      username?: string;
+      password?: string;
+      role?: 'admin' | 'operator' | 'viewer';
+    };
+    if (!body.username?.trim() || !body.password || body.password.length < 8) {
+      return c.json({ error: 'Username and password (at least 8 characters) are required' }, 400);
+    }
+    const role: UserRole = body.role === 'admin' || body.role === 'operator' ? body.role : 'viewer';
+    try {
+      const created = runtime.repos.createUser({ username: body.username, password: body.password, role });
+      const actor = c.get('authActor');
+      runtime.repos.recordAuditLog({
+        actorType: actor?.type ?? 'system',
+        actorId: actor?.id,
+        actorLabel: actor?.label,
+        action: 'user.create',
+        target: created.username,
+        ip: c.get('clientIp'),
+        detail: { role: created.role },
+      });
+      return c.json({ user: created }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Failed to create user' }, 400);
+    }
   });
-  app.delete('/api/admin/users/:id', (c) => c.json({ ok: runtime.repos.deleteUser(c.req.param('id')) }));
+  app.delete('/api/admin/users/:id', (c) => {
+    const targetId = c.req.param('id');
+    const target = runtime.repos.getUserById(targetId);
+    if (!target) return c.json({ error: 'User not found' }, 404);
+    if (target.role === 'admin' && runtime.repos.countAdmins() <= 1) {
+      return c.json({ error: 'Cannot delete the last remaining admin account' }, 400);
+    }
+    const ok = runtime.repos.deleteUser(targetId);
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'user.delete',
+      target: target.username,
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok });
+  });
+
+  // --- Security Center & Audit Logs ---
+  app.get('/api/admin/security/status', (c) => {
+    const actor = c.get('authActor');
+    const config = runtime.getSecurityConfig();
+    const plane = c.get('requestPlane') ?? 'loopback';
+    const activeSessions = actor?.type === 'user' ? runtime.repos.listUserSessions(actor.id) : [];
+    return c.json({
+      config,
+      plane,
+      effectiveRequireApiKey: isEffectiveRequireApiKey(plane, config),
+      tunnel: runtime.tunnel.getActiveInfo(),
+      usersCount: runtime.repos.countUsers(),
+      totpEnabled: Boolean(actor?.user?.totpEnabled),
+      currentSessionId: actor?.sessionId ?? null,
+      activeSessions,
+    });
+  });
+
+  app.patch('/api/admin/security/config', async (c) => {
+    const parsed = SecurityConfigPatchSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    const next = runtime.updateSecurityConfig(parsed.data);
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'security.config.update',
+      ip: c.get('clientIp'),
+      detail: parsed.data as Record<string, unknown>,
+    });
+    return c.json({ ok: true, config: next });
+  });
+
+  app.get('/api/admin/security/audit', (c) => {
+    const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 100)));
+    return c.json({ logs: runtime.repos.listAuditLogs(limit) });
+  });
+
+  app.delete('/api/admin/security/sessions/:id', (c) => {
+    const actor = c.get('authActor');
+    const sid = c.req.param('id');
+    const ok = runtime.repos.revokeSession(sid);
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'session.revoke',
+      target: sid,
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok });
+  });
+
+  // --- Built-in Safe Tunnel Manager (Cloudflare Tunnel + Tailscale Serve/Funnel) ---
+  app.get('/api/admin/tunnel/status', async (c) => {
+    const status = runtime.tunnel.getStatus();
+    if (!status.capabilities || c.req.query('detect') === '1') {
+      await runtime.tunnel.detectCapabilities();
+    }
+    return c.json(runtime.tunnel.getStatus());
+  });
+
+  app.post('/api/admin/tunnel/detect', async (c) => {
+    await runtime.tunnel.detectCapabilities();
+    return c.json(runtime.tunnel.getStatus());
+  });
+
+  app.post('/api/admin/tunnel/start', async (c) => {
+    const parsed = StartTunnelSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    const actor = c.get('authActor');
+    try {
+      const status = await runtime.tunnel.start({
+        mode: parsed.data.mode as TunnelMode,
+        port: parsed.data.port,
+        cloudflareToken: parsed.data.cloudflareToken,
+        cloudflareHostname: parsed.data.cloudflareHostname,
+        saveToken: parsed.data.saveToken,
+      });
+      runtime.repos.recordAuditLog({
+        actorType: actor?.type ?? 'system',
+        actorId: actor?.id,
+        actorLabel: actor?.label,
+        action: 'tunnel.start',
+        target: parsed.data.mode,
+        ip: c.get('clientIp'),
+        detail: { isPublic: status.isPublic, publicUrl: status.publicUrl },
+      });
+      return c.json({ ok: true, status });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      runtime.repos.recordAuditLog({
+        actorType: actor?.type ?? 'system',
+        actorId: actor?.id,
+        actorLabel: actor?.label,
+        action: 'tunnel.start',
+        target: parsed.data.mode,
+        ip: c.get('clientIp'),
+        status: 'error',
+        detail: { error: message },
+      });
+      return c.json({ ok: false, error: message, status: runtime.tunnel.getStatus() }, 400);
+    }
+  });
+
+  app.post('/api/admin/tunnel/stop', async (c) => {
+    const actor = c.get('authActor');
+    const prevMode = runtime.tunnel.getActiveInfo().mode;
+    const status = await runtime.tunnel.stop();
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'tunnel.stop',
+      target: prevMode,
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok: true, status });
+  });
+
+  app.delete('/api/admin/tunnel/token', (c) => {
+    runtime.tunnel.clearSavedCloudflareToken();
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'tunnel.token.clear',
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok: true });
+  });
 
   // --- Cache Stats & Portable Backup / Export / Import ---
   app.get('/api/admin/cache', (c) => c.json(runtime.cache.getStats()));
@@ -919,6 +1888,17 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     const allConns = runtime.repos.listConnections();
     const exportedConnsCount =
       connectionIds && connectionIds.length > 0 ? allConns.filter((x) => connectionIds.includes(x.id)).length : allConns.length;
+
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'backup.export',
+      target: scope,
+      ip: c.get('clientIp'),
+      detail: { encrypted: envelope.encrypted, accounts: exportedConnsCount },
+    });
 
     return c.json({
       envelope,
@@ -980,6 +1960,16 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       runtime.syncBudgetsFromDb();
       runtime.hydrateBudgetUsageFromDb();
       runtime.syncAlertsFromDb();
+      const actor = c.get('authActor');
+      runtime.repos.recordAuditLog({
+        actorType: actor?.type ?? 'system',
+        actorId: actor?.id,
+        actorLabel: actor?.label,
+        action: 'backup.import',
+        target: parsed.data.mode,
+        ip: c.get('clientIp'),
+        detail: { scope: result.scope, accounts: result.accounts },
+      });
       return c.json({ ok: true, result });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : 'Failed to import backup' }, 400);
@@ -1033,8 +2023,13 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     return c.json({ ok: true, job: res.job }, 202);
   });
 
-  // --- Built-in MCP Server Bridge (JSON-RPC 2.0) ---
+  // --- Built-in MCP Server Bridge (JSON-RPC 2.0, Auth-protected) ---
   app.post('/mcp', async (c) => {
+    const auth = authenticateProxy(c, null, 'mcp');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: auth.error } }, auth.status);
+    }
     const req = (await c.req.json()) as { jsonrpc?: string; id?: unknown; method: string; params?: Record<string, unknown> };
     const id = req.id ?? null;
 
@@ -1188,13 +2183,40 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   });
 
   app.post('/api/admin/plugins/yaml', async (c) => {
-    const { yaml } = (await c.req.json()) as { yaml: string };
+    const { yaml } = (await c.req.json().catch(() => ({}))) as { yaml?: string };
+    if (!yaml || typeof yaml !== 'string') {
+      return c.json({ ok: false, error: 'YAML content is required' }, 400);
+    }
     try {
       const mod = compileYamlProvider(yaml);
+      if (!validatePluginId(mod.manifest.id)) {
+        return c.json({ ok: false, error: `Invalid plugin id "${mod.manifest.id}"` }, 400);
+      }
+      const secCfg = runtime.getSecurityConfig();
+      const baseUrlField = mod.manifest.authFields.find((f) => f.name === 'baseUrl');
+      if (typeof baseUrlField?.default === 'string' && baseUrlField.default.trim()) {
+        const allowPrivate = secCfg.allowPrivateUrls || mod.manifest.tier === 'selfhosted';
+        const urlCheck = await validateExternalUrl(baseUrlField.default, { allowPrivate });
+        if (!urlCheck.ok) {
+          return c.json({ ok: false, error: `Plugin baseUrl rejected: ${urlCheck.error}` }, 400);
+        }
+      }
       fs.mkdirSync(runtime.pluginsDir, { recursive: true });
       const filePath = path.join(runtime.pluginsDir, `${mod.manifest.id}.provider.yaml`);
+      if (!ensurePathInsideDir(runtime.pluginsDir, filePath)) {
+        return c.json({ ok: false, error: 'Invalid plugin target path' }, 400);
+      }
       fs.writeFileSync(filePath, yaml, 'utf8');
       runtime.registry.register(mod, filePath);
+      const actor = c.get('authActor');
+      runtime.repos.recordAuditLog({
+        actorType: actor?.type ?? 'system',
+        actorId: actor?.id,
+        actorLabel: actor?.label,
+        action: 'plugin.yaml.write',
+        target: mod.manifest.id,
+        ip: c.get('clientIp'),
+      });
       return c.json({ ok: true, id: mod.manifest.id, name: mod.manifest.name, filePath });
     } catch (e) {
       return c.json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 400);
@@ -1234,6 +2256,13 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
     };
     const mod = runtime.registry.get(body.providerId);
     if (!mod) return c.json({ error: `Unknown provider: ${body.providerId}` }, 400);
+    const customBaseUrl = typeof body.credential?.baseUrl === 'string' ? body.credential.baseUrl.trim() : '';
+    if (customBaseUrl) {
+      const secCfg = runtime.getSecurityConfig();
+      const allowPrivate = secCfg.allowPrivateUrls || mod.manifest.tier === 'selfhosted';
+      const check = await validateExternalUrl(customBaseUrl, { allowPrivate });
+      if (!check.ok) return c.json({ error: `Connection baseUrl rejected: ${check.error}` }, 400);
+    }
     const created = runtime.repos.createConnection({
       providerId: mod.manifest.id,
       label: body.label,
@@ -1366,14 +2395,27 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   app.get('/api/admin/endpoints/:slug/snippets', (c) => {
     const slug = c.req.param('slug');
     const ep = runtime.repos.getEndpointBySlug(slug);
-    const origin = new URL(c.req.url).origin;
-    const base = slug === 'default' ? origin : `${origin}/e/${slug}`;
+    const localOrigin = new URL(c.req.url).origin;
+    const tunnelInfo = runtime.tunnel.getActiveInfo();
+    const useTunnel = c.req.query('target') === 'tunnel' && Boolean(tunnelInfo.publicUrl);
+    const activeOrigin = useTunnel && tunnelInfo.publicUrl ? tunnelInfo.publicUrl.replace(/\/+$/, '') : localOrigin;
+    const base = slug === 'default' ? activeOrigin : `${activeOrigin}/e/${slug}`;
+    const localBase = slug === 'default' ? localOrigin : `${localOrigin}/e/${slug}`;
+    const tunnelBase = tunnelInfo.publicUrl
+      ? slug === 'default'
+        ? tunnelInfo.publicUrl.replace(/\/+$/, '')
+        : `${tunnelInfo.publicUrl.replace(/\/+$/, '')}/e/${slug}`
+      : null;
     const model = ep?.defaultModel || 'combo/coding-max';
     const key = '<YOUR_OMNI_API_KEY>';
     return c.json({
       baseUrl: `${base}/v1`,
       openaiBaseUrl: `${base}/v1`,
       anthropicBaseUrl: base,
+      localBaseUrl: `${localBase}/v1`,
+      tunnelBaseUrl: tunnelBase ? `${tunnelBase}/v1` : null,
+      tunnelPublicUrl: tunnelInfo.publicUrl,
+      tunnelMode: tunnelInfo.mode,
       surfaces: ep?.surfaces ?? { openai: true, anthropic: true, responses: false, gemini: false },
       snippets: {
         claudeCode: `export ANTHROPIC_BASE_URL="${base}"\nexport ANTHROPIC_AUTH_TOKEN="${key}"\nexport ANTHROPIC_MODEL="${model}"\nclaude`,
@@ -1389,11 +2431,56 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
   // --- API Keys ---
   app.get('/api/admin/keys', (c) => c.json({ keys: runtime.repos.listApiKeys() }));
   app.post('/api/admin/keys', async (c) => {
-    const body = (await c.req.json()) as { label: string; endpointId?: string | null; scopes?: string[] };
-    const created = runtime.repos.createApiKey(body);
+    const parsed = CreateKeySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    const created = runtime.repos.createApiKey(parsed.data);
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'apikey.create',
+      target: created.record.label,
+      ip: c.get('clientIp'),
+      detail: { keyPrefix: created.record.keyPrefix, scopes: created.record.scopes, endpointId: created.record.endpointId },
+    });
     return c.json(created, 201);
   });
-  app.delete('/api/admin/keys/:id', (c) => c.json({ ok: runtime.repos.deleteApiKey(c.req.param('id')) }));
+  app.patch('/api/admin/keys/:id', async (c) => {
+    const parsed = PatchKeySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues.map((i) => i.message).join('; ') }, 400);
+    }
+    const updated = runtime.repos.updateApiKey(c.req.param('id'), parsed.data);
+    if (!updated) return c.json({ error: 'API key not found' }, 404);
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'apikey.update',
+      target: updated.label,
+      ip: c.get('clientIp'),
+      detail: parsed.data as Record<string, unknown>,
+    });
+    return c.json({ ok: true, key: updated });
+  });
+  app.delete('/api/admin/keys/:id', (c) => {
+    const id = c.req.param('id');
+    const ok = runtime.repos.deleteApiKey(id);
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'apikey.delete',
+      target: id,
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok });
+  });
 
   // --- Budgets ---
   app.get('/api/admin/budgets', (c) => {
@@ -1527,12 +2614,18 @@ export function createGatewayApp(runtime: OmniRuntime, opts: { dashboardDistDir?
       }
       const ext = path.extname(filePath);
       const data = fs.readFileSync(filePath);
-      return new Response(data, {
-        headers: {
-          'Content-Type': MIME[ext] ?? 'application/octet-stream',
-          'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
-        },
-      });
+      const headers: Record<string, string> = {
+        'Content-Type': MIME[ext] ?? 'application/octet-stream',
+        'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+      };
+      if (ext === '.html') {
+        headers['Content-Security-Policy'] =
+          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+      }
+      return new Response(data, { headers });
     });
   }
 

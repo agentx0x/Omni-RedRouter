@@ -62,6 +62,22 @@ export type LiveEvent =
       ts: number;
       phase: string;
       error?: string | null;
+    }
+  | {
+      type: 'tunnel.status';
+      ts: number;
+      state: 'stopped' | 'starting' | 'running' | 'error';
+      mode: string | null;
+      isPublic: boolean;
+      publicUrl: string | null;
+      error?: string | null;
+    }
+  | {
+      type: 'security.alert';
+      ts: number;
+      action: string;
+      ip: string | null;
+      detail: string;
     };
 
 export type EventListener = (event: LiveEvent) => void;

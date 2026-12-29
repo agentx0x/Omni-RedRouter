@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { SCHEMA_SQL } from './schema.ts';
+import { MIGRATION_STATEMENTS, SCHEMA_SQL } from './schema.ts';
 
 export interface DbOptions {
   dbPath: string; // ':memory:' or file path
@@ -24,6 +24,13 @@ export class OmniDatabase {
     this.sqlite.exec('PRAGMA foreign_keys = ON;');
     this.sqlite.exec('PRAGMA busy_timeout = 5000;');
     this.sqlite.exec(SCHEMA_SQL);
+    for (const stmt of MIGRATION_STATEMENTS) {
+      try {
+        this.sqlite.exec(stmt);
+      } catch {
+        // Ignore if column already exists on upgraded databases
+      }
+    }
   }
 
   backupToFile(destPath: string): void {

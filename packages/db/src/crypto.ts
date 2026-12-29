@@ -139,3 +139,87 @@ export function verifySessionToken<T = Record<string, unknown>>(token: string, s
     return null;
   }
 }
+
+export function deriveSubkey(masterKey: Buffer, info: string): Buffer {
+  const derived = crypto.hkdfSync('sha256', masterKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32);
+  return Buffer.from(derived);
+}
+
+// --- Pure-Node RFC 6238 TOTP (2FA) — Zero Native Dependencies ---
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function base32Encode(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+export function base32Decode(input: string): Buffer {
+  const cleaned = input.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of cleaned) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+export function generateTotpSecret(): string {
+  return base32Encode(crypto.randomBytes(20));
+}
+
+export function generateTotpCode(secret: string, timeMs = Date.now(), stepSec = 30, digits = 6): string {
+  const key = base32Decode(secret);
+  const counter = Math.floor(timeMs / 1000 / stepSec);
+  const buf = Buffer.alloc(8);
+  buf.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
+  buf.writeUInt32BE(counter >>> 0, 4);
+  const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+  const offset = (hmac[hmac.length - 1] ?? 0) & 0x0f;
+  const codeInt =
+    (((hmac[offset] ?? 0) & 0x7f) << 24) |
+    (((hmac[offset + 1] ?? 0) & 0xff) << 16) |
+    (((hmac[offset + 2] ?? 0) & 0xff) << 8) |
+    ((hmac[offset + 3] ?? 0) & 0xff);
+  return String(codeInt % 10 ** digits).padStart(digits, '0');
+}
+
+export function verifyTotpCode(secret: string, code: string, window = 1, timeMs = Date.now()): boolean {
+  const clean = code.replace(/\s|-/g, '');
+  if (!/^\d{6}$/.test(clean)) return false;
+  const provided = Buffer.from(clean, 'utf8');
+  let matched = false;
+  for (let delta = -window; delta <= window; delta++) {
+    const candidate = Buffer.from(generateTotpCode(secret, timeMs + delta * 30_000), 'utf8');
+    if (candidate.length === provided.length && crypto.timingSafeEqual(candidate, provided)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+export function buildTotpUri(opts: { secret: string; username: string; issuer?: string }): string {
+  const issuer = opts.issuer ?? 'Omni-RedRouter';
+  const label = encodeURIComponent(`${issuer}:${opts.username}`);
+  return `otpauth://totp/${label}?secret=${encodeURIComponent(opts.secret)}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}

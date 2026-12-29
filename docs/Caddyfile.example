@@ -1,0 +1,45 @@
+# Production Caddyfile for VPS / Server deployments of Omni-RedRouter
+# Automatic Let's Encrypt HTTPS + Split-Plane Isolation:
+#   - Public internet: ONLY API proxy surfaces (/v1/*, /e/*, /v1beta/*) authenticated by omni_sk_* API keys
+#   - Admin Dashboard (/api/admin/*, /, /mcp, /metrics): Restricted to Tailscale CGNAT (100.64.0.0/10) or loopback
+
+api.yourdomain.com {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    # Public AI Proxy Plane (API Key required by Omni-RedRouter)
+    @public_api {
+        path /v1/* /e/* /v1beta/* /api/health
+    }
+    handle @public_api {
+        reverse_proxy 127.0.0.1:20128 {
+            flush_interval -1
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    # Private Admin Plane (Tailscale / Loopback only)
+    @private_admin {
+        remote_ip 127.0.0.1 ::1 100.64.0.0/10
+    }
+    handle @private_admin {
+        reverse_proxy 127.0.0.1:20128 {
+            flush_interval -1
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    # Deny everything else from the public internet
+    handle {
+        respond "Forbidden" 403
+    }
+}

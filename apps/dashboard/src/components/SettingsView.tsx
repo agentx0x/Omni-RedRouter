@@ -21,6 +21,8 @@ import {
 import { toast } from 'sonner';
 import { apiFetch, type UpdateStatusResponse } from '../lib/api';
 import { PortabilityPanel } from './PortabilityPanel';
+import { SecurityCenterPanel } from './SecurityCenterPanel';
+import { TunnelPanel } from './TunnelPanel';
 import { UpdateChangelogView, UpdateProgressView } from './UpdateBeacon';
 
 type UserRole = 'admin' | 'operator' | 'viewer';
@@ -97,7 +99,7 @@ function formatRelativeTime(ts?: number | null): string {
   return `${Math.floor(sec / 86400)}d ago`;
 }
 
-export function SettingsView() {
+export function SettingsView({ onSessionInvalidated }: { onSessionInvalidated?: () => void } = {}) {
   const qc = useQueryClient();
 
   const [username, setUsername] = useState('');
@@ -254,8 +256,8 @@ export function SettingsView() {
 
   const handleAddUser = async () => {
     const cleanUser = username.trim();
-    if (!cleanUser || password.length < 6) {
-      toast.error('Enter a username and a password (at least 6 characters)');
+    if (!cleanUser || password.length < 8) {
+      toast.error('Enter a username and a password (at least 8 characters)');
       return;
     }
     setAddingUser(true);
@@ -397,8 +399,14 @@ export function SettingsView() {
 
       {/* Main 2-Column Grid */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Left Column: System Updates, Access & Alerts */}
+        {/* Left Column: Remote Tunnels, Security Policy, System Updates, Access & Alerts */}
         <div className="space-y-4">
+          {/* Remote Access & Safe Tunnels (Cloudflare + Tailscale) */}
+          <TunnelPanel />
+
+          {/* Security Center (Zero-Bypass Policy, 2FA, Sessions & Audit Log) */}
+          <SecurityCenterPanel onSessionInvalidated={onSessionInvalidated} />
+
           {/* System Updates (Manual Check + 1-Click Safe Update) */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -594,7 +602,7 @@ export function SettingsView() {
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') void handleAddUser();
                   }}
-                  placeholder="Password (6+)"
+                  placeholder="Password (8+)"
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-2 pr-8 pl-3 text-xs text-zinc-100 outline-none focus:border-red-500/60"
                 />
                 <button
