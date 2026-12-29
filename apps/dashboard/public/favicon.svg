@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <style>
+    .bg { fill: #121216; stroke: #2a2a32; }
+    .muted { stroke: #52525b; }
+    .ink-stroke { stroke: #f4f4f5; }
+    .ink-fill { fill: #f4f4f5; }
+    .red-stroke { stroke: #ef4444; }
+    .red-fill { fill: #ef4444; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #ffffff; stroke: #dde3ec; }
+      .muted { stroke: #94a3b8; }
+      .ink-stroke { stroke: #0f172a; }
+      .ink-fill { fill: #0f172a; }
+      .red-stroke { stroke: #dc2626; }
+      .red-fill { fill: #dc2626; }
+    }
+  </style>
+  <rect class="bg" x="2" y="2" width="60" height="60" rx="15" stroke-width="2.5" />
+  <!-- Standby straight continuation -->
+  <path class="muted" d="M30 40H50" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 8" />
+  <!-- Ingress to breaker hub -->
+  <path class="ink-stroke" d="M13 40H29" stroke-width="6" stroke-linecap="round" />
+  <!-- Crimson sharp reroute deflection -->
+  <path class="red-stroke" d="M29 40L47 18" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
+  <path class="red-stroke" d="M36 17H48V29" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Breaker junction hub -->
+  <circle class="ink-fill" cx="29" cy="40" r="6" />
+  <circle class="red-fill" cx="29" cy="40" r="2.5" />
+</svg>

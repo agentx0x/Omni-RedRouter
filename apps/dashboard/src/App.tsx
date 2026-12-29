@@ -54,6 +54,7 @@ import { BudgetsView } from './components/BudgetsView';
 import { ThemeToggle, useTheme } from './components/ThemeToggle';
 import { UpdateBeacon } from './components/UpdateBeacon';
 import { PortabilityPanel } from './components/PortabilityPanel';
+import { OmniBrandMark } from './components/OmniBrandMark';
 
 type NavTab = 'overview' | 'providers' | 'combos' | 'endpoints' | 'budgets' | 'translator' | 'playground' | 'settings';
 
@@ -238,9 +239,7 @@ export default function App() {
       {/* Brand Header */}
       <div className="mb-5 flex items-center justify-between px-2 py-1">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-600/15 text-red-500 ring-1 ring-red-500/30">
-            <Zap className="h-4 w-4" />
-          </div>
+          <OmniBrandMark className="h-8 w-8 shrink-0" />
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold tracking-tight text-zinc-50">Omni-RedRouter</div>
             <div className="font-mono text-[11px] text-zinc-500">v{ov?.system.version ?? '0.2.0'}</div>

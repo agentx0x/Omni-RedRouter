@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react';
-import { Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck, Zap } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiError, apiFetch, type AuthStatusResponse } from '../lib/api';
+import { OmniBrandMark } from './OmniBrandMark';
 
 export function AuthGate({
   status,
@@ -96,9 +97,7 @@ export function AuthGate({
     <div className="flex min-h-screen items-center justify-center bg-[var(--omni-bg)] px-4 py-10 text-zinc-100">
       <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6 shadow-xl">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-600/15 text-red-500 ring-1 ring-red-500/30">
-            <Zap className="h-5 w-5" />
-          </div>
+          <OmniBrandMark className="h-10 w-10 shrink-0" />
           <div>
             <h1 className="text-base font-semibold tracking-tight text-zinc-50">Omni-RedRouter</h1>
             <p className="text-xs text-zinc-400">
