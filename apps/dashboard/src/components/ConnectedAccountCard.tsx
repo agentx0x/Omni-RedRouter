@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlertTriangle, CheckCircle2, Globe, Loader2, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, Globe, Loader2, Pause, Play, RefreshCw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch, type OverviewData } from '../lib/api';
 
@@ -30,17 +30,26 @@ export function ConnectedAccountCard({
   onRefresh,
   testTrigger = 0,
   testDelayMs = 0,
+  hasQuotaSync = false,
+  onTestFinished,
 }: {
   connection: ConnectionItem;
   onRefresh: () => void;
   testTrigger?: number;
   testDelayMs?: number;
+  hasQuotaSync?: boolean;
+  onTestFinished?: (ok: boolean) => void;
 }) {
   const [testState, setTestState] = useState<TestState>({ phase: 'idle' });
   const [lastOutcome, setLastOutcome] = useState<AdoptedHealth | null>(null);
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyInput, setProxyInput] = useState('');
   const [proxyBusy, setProxyBusy] = useState(false);
+  const [togglingEnabled, setTogglingEnabled] = useState(false);
+  const [syncingQuota, setSyncingQuota] = useState(false);
+  const [editingPriority, setEditingPriority] = useState(false);
+  const [priorityDraft, setPriorityDraft] = useState(String(connection.priority));
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const resetTimerRef = useRef<number | null>(null);
   const lastTriggerRef = useRef(testTrigger);
   const handleTestRef = useRef<() => Promise<void>>(async () => {});
@@ -103,6 +112,7 @@ export function ConnectedAccountCard({
           resetTimerRef.current = null;
         }, ERROR_DISPLAY_MS);
       }
+      onTestFinished?.(r.ok);
       onRefresh();
     } catch (err) {
       setLastOutcome('error');
@@ -114,14 +124,66 @@ export function ConnectedAccountCard({
         setTestState({ phase: 'idle' });
         resetTimerRef.current = null;
       }, ERROR_DISPLAY_MS);
+      onTestFinished?.(false);
     }
   };
   handleTestRef.current = handleTest;
 
+  const handleToggleEnabled = async () => {
+    if (togglingEnabled) return;
+    setTogglingEnabled(true);
+    try {
+      await apiFetch(`/api/admin/connections/${connection.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: !connection.enabled }),
+      });
+      toast.success(connection.enabled ? `Paused ${connection.label}` : `Resumed ${connection.label}`);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update account');
+    } finally {
+      setTogglingEnabled(false);
+    }
+  };
+
+  const handleSavePriority = async () => {
+    const parsed = Number.parseInt(priorityDraft, 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 9999) {
+      toast.error('Priority must be between 1 and 9999');
+      return;
+    }
+    setEditingPriority(false);
+    if (parsed === connection.priority) return;
+    try {
+      await apiFetch(`/api/admin/connections/${connection.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ priority: parsed }),
+      });
+      toast.success(`Updated priority to ${parsed}`);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update priority');
+    }
+  };
+
+  const handleSyncQuota = async () => {
+    if (syncingQuota) return;
+    setSyncingQuota(true);
+    try {
+      await apiFetch(`/api/admin/connections/${connection.id}/sync-quota`, { method: 'POST' });
+      toast.success(`Synced quota for ${connection.label}`);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Quota sync failed');
+    } finally {
+      setSyncingQuota(false);
+    }
+  };
+
   const handleDelete = async () => {
     clearResetTimer();
     await apiFetch(`/api/admin/connections/${connection.id}`, { method: 'DELETE' });
-    toast.success('Removed account');
+    toast.success(`Removed ${connection.label}`);
     onRefresh();
   };
 
@@ -172,6 +234,7 @@ export function ConnectedAccountCard({
     }
   };
 
+  const isPaused = !connection.enabled;
   const adoptedHealth: AdoptedHealth = lastOutcome ?? deriveConnectionHealth(connection);
 
   const cardStateClass =
@@ -181,16 +244,18 @@ export function ConnectedAccountCard({
         ? 'account-card-success'
         : testState.phase === 'error'
           ? 'account-card-error'
-          : adoptedHealth === 'healthy'
-            ? 'account-card-adopted-success'
-            : 'account-card-adopted-error';
+          : isPaused
+            ? 'border-zinc-800 bg-zinc-900/50 opacity-75'
+            : adoptedHealth === 'healthy'
+              ? 'account-card-adopted-success'
+              : 'account-card-adopted-error';
 
   const resultDurationMs = testState.phase === 'success' ? SUCCESS_DISPLAY_MS : ERROR_DISPLAY_MS;
 
   const isGreenTone =
-    testState.phase === 'success' || (testState.phase === 'idle' && adoptedHealth === 'healthy');
+    testState.phase === 'success' || (testState.phase === 'idle' && !isPaused && adoptedHealth === 'healthy');
   const isOrangeTone =
-    testState.phase === 'error' || (testState.phase === 'idle' && adoptedHealth === 'error');
+    testState.phase === 'error' || (testState.phase === 'idle' && !isPaused && adoptedHealth === 'error');
 
   return (
     <div
@@ -278,12 +343,19 @@ export function ConnectedAccountCard({
               className={`h-1.5 w-1.5 shrink-0 rounded-full transition-colors duration-300 ${
                 testState.phase === 'testing'
                   ? 'animate-pulse bg-indigo-300'
-                  : isGreenTone
-                    ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]'
-                    : 'bg-orange-400 shadow-[0_0_8px_rgba(251,146,60,0.85)]'
+                  : isPaused
+                    ? 'bg-zinc-500'
+                    : isGreenTone
+                      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]'
+                      : 'bg-orange-400 shadow-[0_0_8px_rgba(251,146,60,0.85)]'
               }`}
             />
             <div className="truncate font-medium text-zinc-100">{connection.label}</div>
+            {isPaused && (
+              <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                Paused
+              </span>
+            )}
             {connection.proxyMasked && (
               <span
                 title={`Outbound proxy: ${connection.proxyMasked}${connection.proxyPoolCount && connection.proxyPoolCount > 1 ? ` (+${connection.proxyPoolCount - 1} in pool)` : ''}`}
@@ -349,17 +421,59 @@ export function ConnectedAccountCard({
                   exit={{ opacity: 0, y: -3 }}
                   transition={{ duration: 0.22 }}
                   title={connection.lastError ?? undefined}
-                  className="truncate font-mono text-[11px] text-zinc-400"
+                  className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-zinc-400"
                 >
-                  {connection.providerId} · pri {connection.priority} ·{' '}
+                  {editingPriority ? (
+                    <span className="inline-flex items-center gap-1">
+                      <span>pri</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={9999}
+                        value={priorityDraft}
+                        onChange={(e) => setPriorityDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handleSavePriority();
+                          if (e.key === 'Escape') {
+                            setPriorityDraft(String(connection.priority));
+                            setEditingPriority(false);
+                          }
+                        }}
+                        autoFocus
+                        className="w-14 rounded border border-zinc-700 bg-zinc-950 px-1 py-0.5 text-[11px] text-zinc-100 outline-none focus:border-red-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSavePriority()}
+                        className="rounded p-0.5 text-emerald-400 hover:bg-emerald-500/15"
+                        title="Save priority"
+                      >
+                        <Check className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPriorityDraft(String(connection.priority));
+                        setEditingPriority(true);
+                      }}
+                      title="Click to edit failover priority (lower runs first)"
+                      className="rounded px-1 py-0.5 text-zinc-400 transition-colors hover:bg-zinc-800/80 hover:text-zinc-200"
+                    >
+                      pri {connection.priority}
+                    </button>
+                  )}
                   <span
                     className={
-                      adoptedHealth === 'healthy'
-                        ? 'font-medium text-emerald-300'
-                        : 'font-medium text-orange-300'
+                      isPaused
+                        ? 'font-medium text-zinc-400'
+                        : adoptedHealth === 'healthy'
+                          ? 'font-medium text-emerald-300'
+                          : 'font-medium text-orange-300'
                     }
                   >
-                    {adoptedHealth === 'healthy' ? 'healthy' : connection.status || 'degraded'}
+                    {isPaused ? 'paused' : adoptedHealth === 'healthy' ? 'healthy' : connection.status || 'degraded'}
                   </span>
                 </motion.div>
               )}
@@ -367,7 +481,31 @@ export function ConnectedAccountCard({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
+          {hasQuotaSync && (
+            <button
+              type="button"
+              disabled={syncingQuota}
+              onClick={() => void handleSyncQuota()}
+              title="Sync billing quota now"
+              aria-label="Sync billing quota"
+              className="rounded p-1 text-zinc-400 transition-colors hover:text-emerald-300 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingQuota ? 'animate-spin text-emerald-300' : ''}`} />
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={togglingEnabled}
+            onClick={() => void handleToggleEnabled()}
+            title={isPaused ? 'Resume account in routing pool' : 'Pause account (exclude from routing)'}
+            aria-label={isPaused ? 'Resume account' : 'Pause account'}
+            className={`rounded p-1 transition-colors ${
+              isPaused ? 'text-amber-300 hover:text-emerald-300' : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+          </button>
           <button
             type="button"
             onClick={() => setProxyOpen((v) => !v)}
@@ -402,14 +540,26 @@ export function ConnectedAccountCard({
               'Test'
             )}
           </button>
-          <button
-            type="button"
-            onClick={handleDelete}
-            className="rounded p-1 text-zinc-400 transition-colors hover:text-red-400"
-            title="Remove account"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+          {confirmDelete ? (
+            <button
+              type="button"
+              onClick={() => void handleDelete()}
+              onMouseLeave={() => setConfirmDelete(false)}
+              className="omni-press rounded border border-red-500/60 bg-red-500/20 px-2 py-1 text-[11px] font-medium text-red-200 hover:bg-red-500/30"
+              title="Click again to permanently remove"
+            >
+              Remove?
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              className="rounded p-1 text-zinc-400 transition-colors hover:text-red-400"
+              title="Remove account"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 

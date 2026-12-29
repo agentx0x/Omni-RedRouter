@@ -5,7 +5,6 @@ import { Command } from 'cmdk';
 import { toast } from 'sonner';
 import {
   Activity,
-  ChevronDown,
   Code2,
   Cpu,
   Download,
@@ -14,6 +13,7 @@ import {
   KeyRound,
   Layers,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Monitor,
@@ -47,8 +47,8 @@ import { RouteFlowBuilder } from './components/RouteFlowBuilder';
 import { TranslatorWorkbench, type PlaygroundHandoff, type TranslatorHandoff } from './components/TranslatorWorkbench';
 import { PlaygroundView } from './components/PlaygroundView';
 import { SettingsView } from './components/SettingsView';
-import { ProviderCard } from './components/ProviderCard';
-import { ConnectedAccountCard } from './components/ConnectedAccountCard';
+import { ProviderCard, classifyConnection } from './components/ProviderCard';
+import { ProviderAccountDrawer } from './components/ProviderAccountDrawer';
 import { EndpointsView, type ApiKeyItem, type EndpointItem } from './components/EndpointsView';
 import { BudgetsView } from './components/BudgetsView';
 import { ThemeToggle, useTheme } from './components/ThemeToggle';
@@ -838,23 +838,44 @@ function ProvidersView({
   onRefresh: () => void;
 }) {
   const [search, setSearch] = useState('');
-  const [tierFilter, setTierFilter] = useState<'all' | 'connected' | 'free' | 'cheap' | 'subscription' | 'cloud' | 'custom'>('all');
-  const [accountsCollapsed, setAccountsCollapsed] = useState(false);
-  const [groupAccounts, setGroupAccounts] = useState(false);
-  const [testAllTick, setTestAllTick] = useState(0);
-  const [addingProvider, setAddingProvider] = useState<ProviderItem | null>(null);
+  const [tierFilter, setTierFilter] = useState<
+    'all' | 'connected' | 'attention' | 'free' | 'cheap' | 'subscription' | 'cloud' | 'custom'
+  >('all');
+  const [drawerState, setDrawerState] = useState<{ providerId: string; showAdd: boolean } | null>(null);
+  const [testingProviders, setTestingProviders] = useState<Set<string>>(() => new Set());
+  const [globalTesting, setGlobalTesting] = useState(false);
+  const [providerFlashes, setProviderFlashes] = useState<
+    Record<string, { signal: number; tone: 'emerald' | 'orange' }>
+  >({});
   const [portabilityModal, setPortabilityModal] = useState<'export' | 'import' | null>(null);
   const [yamlModal, setYamlModal] = useState(false);
   const [yamlText, setYamlText] = useState(
     `id: my-custom-ai\nname: My Custom AI\nextends: openai-compatible\nbaseUrl: https://api.example.com/v1\nwebsite: https://example.com\ntier: cheap\nmodels:\n  - id: my-model-1\n    contextWindow: 128000`
   );
-  const [label, setLabel] = useState('');
-  const [fields, setFields] = useState<Record<string, string>>({});
+
+  const connectionsByProvider = useMemo(() => {
+    const map = new Map<string, OverviewData['connections']>();
+    for (const c of connections) {
+      const list = map.get(c.providerId) ?? [];
+      list.push(c);
+      map.set(c.providerId, list);
+    }
+    return map;
+  }, [connections]);
+
+  const degradedProviderIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of connections) {
+      if (classifyConnection(c) === 'degraded') set.add(c.providerId);
+    }
+    return set;
+  }, [connections]);
 
   const filterCounts = useMemo(() => {
     const counts = {
       all: providers.length,
       connected: 0,
+      attention: 0,
       free: 0,
       cheap: 0,
       subscription: 0,
@@ -862,7 +883,9 @@ function ProvidersView({
       custom: 0,
     };
     for (const p of providers) {
-      if (p.accountsCount > 0) counts.connected += 1;
+      const pConns = connectionsByProvider.get(p.manifest.id);
+      if (p.accountsCount > 0 || (pConns && pConns.length > 0)) counts.connected += 1;
+      if (degradedProviderIds.has(p.manifest.id)) counts.attention += 1;
       const t = p.manifest.tier.toLowerCase();
       if (t === 'free') counts.free += 1;
       else if (t === 'cheap') counts.cheap += 1;
@@ -871,7 +894,14 @@ function ProvidersView({
       if (p.source !== 'builtin') counts.custom += 1;
     }
     return counts;
-  }, [providers]);
+  }, [providers, connectionsByProvider, degradedProviderIds]);
+
+  // If the user was on 'attention' and all issues are resolved, fall back to 'all'
+  useEffect(() => {
+    if (tierFilter === 'attention' && filterCounts.attention === 0) {
+      setTierFilter('all');
+    }
+  }, [tierFilter, filterCounts.attention]);
 
   const sorted = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -882,7 +912,9 @@ function ProvidersView({
           return false;
         }
         const t = p.manifest.tier.toLowerCase();
-        if (tierFilter === 'connected') return p.accountsCount > 0;
+        const count = connectionsByProvider.get(p.manifest.id)?.length ?? p.accountsCount;
+        if (tierFilter === 'connected') return count > 0;
+        if (tierFilter === 'attention') return degradedProviderIds.has(p.manifest.id);
         if (tierFilter === 'free') return t === 'free';
         if (tierFilter === 'cheap') return t === 'cheap';
         if (tierFilter === 'subscription') return t === 'subscription';
@@ -891,63 +923,79 @@ function ProvidersView({
         return true;
       })
       .sort((a, b) => {
-        // Keep connected providers slightly elevated when browsing all without search
-        if (tierFilter === 'all' && !q && (a.accountsCount > 0) !== (b.accountsCount > 0)) {
-          return a.accountsCount > 0 ? -1 : 1;
+        // Smart sorting when browsing without a search query: degraded first, then connected by account count
+        if (!q && (tierFilter === 'all' || tierFilter === 'connected')) {
+          const aDegraded = degradedProviderIds.has(a.manifest.id);
+          const bDegraded = degradedProviderIds.has(b.manifest.id);
+          if (aDegraded !== bDegraded) return aDegraded ? -1 : 1;
+
+          const aCount = connectionsByProvider.get(a.manifest.id)?.length ?? a.accountsCount;
+          const bCount = connectionsByProvider.get(b.manifest.id)?.length ?? b.accountsCount;
+          if ((aCount > 0) !== (bCount > 0)) return aCount > 0 ? -1 : 1;
+          if (aCount !== bCount) return bCount - aCount;
         }
         const ia = priorityIds.indexOf(a.manifest.id);
         const ib = priorityIds.indexOf(b.manifest.id);
         if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
         return a.manifest.name.localeCompare(b.manifest.name);
       });
-  }, [providers, search, tierFilter]);
+  }, [providers, search, tierFilter, connectionsByProvider, degradedProviderIds]);
 
-  const connectionHealthSummary = useMemo(() => {
-    let healthy = 0;
-    let degraded = 0;
-    const providerIds = new Set<string>();
-    for (const c of connections) {
-      providerIds.add(c.providerId);
-      if (c.lastError || !c.enabled || c.status.toLowerCase() !== 'healthy') degraded += 1;
-      else healthy += 1;
-    }
-    return { healthy, degraded, providerCount: providerIds.size };
-  }, [connections]);
+  const triggerProviderFlash = (providerId: string, tone: 'emerald' | 'orange') => {
+    setProviderFlashes((prev) => ({
+      ...prev,
+      [providerId]: { signal: (prev[providerId]?.signal ?? 0) + 1, tone },
+    }));
+  };
 
-  const groupedConnections = useMemo(() => {
-    const map = new Map<string, OverviewData['connections']>();
-    for (const c of connections) {
-      const list = map.get(c.providerId) ?? [];
-      list.push(c);
-      map.set(c.providerId, list);
-    }
-    return Array.from(map.entries());
-  }, [connections]);
+  const handleGlobalTestAll = async () => {
+    if (globalTesting || connections.length === 0) return;
+    setGlobalTesting(true);
 
-  const providerNameById = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const p of providers) m.set(p.manifest.id, p.manifest.name);
-    return m;
-  }, [providers]);
+    const providerGroups = Array.from(connectionsByProvider.entries());
+    let okCount = 0;
+    let failCount = 0;
 
-  const handleSaveAccount = async () => {
-    if (!addingProvider) return;
     try {
-      await apiFetch('/api/admin/connections', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: addingProvider.manifest.id,
-          label: label || `${addingProvider.manifest.name} #${addingProvider.accountsCount + 1}`,
-          credential: fields,
-        }),
-      });
-      toast.success(`Added ${addingProvider.manifest.name} account`);
-      setAddingProvider(null);
-      setLabel('');
-      setFields({});
+      for (const [providerId, list] of providerGroups) {
+        setTestingProviders((prev) => {
+          const next = new Set(prev);
+          next.add(providerId);
+          return next;
+        });
+
+        let providerHadFailure = false;
+        const results = await Promise.allSettled(
+          list.map((c) =>
+            apiFetch<{ ok: boolean }>(`/api/admin/connections/${c.id}/test`, { method: 'POST' })
+          )
+        );
+        for (const res of results) {
+          if (res.status === 'fulfilled' && res.value.ok) {
+            okCount += 1;
+          } else {
+            failCount += 1;
+            providerHadFailure = true;
+          }
+        }
+
+        setTestingProviders((prev) => {
+          const next = new Set(prev);
+          next.delete(providerId);
+          return next;
+        });
+        triggerProviderFlash(providerId, providerHadFailure ? 'orange' : 'emerald');
+      }
+
       onRefresh();
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Failed to save');
+      if (failCount === 0) {
+        toast.success(`Tested ${okCount} ${okCount === 1 ? 'account' : 'accounts'} — all healthy`);
+      } else {
+        toast.warning(`Tested ${okCount + failCount} accounts: ${okCount} healthy, ${failCount} degraded`);
+      }
+    } finally {
+      setTestingProviders(new Set());
+      setGlobalTesting(false);
     }
   };
 
@@ -965,9 +1013,16 @@ function ProvidersView({
     }
   };
 
+  const activeDrawerProvider = drawerState
+    ? providers.find((p) => p.manifest.id === drawerState.providerId) ?? null
+    : null;
+  const activeDrawerIndex = activeDrawerProvider
+    ? Math.max(0, providers.findIndex((p) => p.manifest.id === activeDrawerProvider.manifest.id))
+    : 0;
+
   return (
     <div className="space-y-5">
-      {/* Command Bar + Tier Filters */}
+      {/* Command Bar + Slim Tier & Status Filter Toolbar */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="relative w-full max-w-md">
@@ -1027,13 +1082,14 @@ function ProvidersView({
           </div>
         </div>
 
-        {/* Tier & Status Filter Pills */}
+        {/* Tier & Status Filter Pills + Global Test All */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
                 { id: 'all', label: 'All' },
                 { id: 'connected', label: 'Connected' },
+                ...(filterCounts.attention > 0 ? [{ id: 'attention' as const, label: 'Needs attention' }] : []),
                 { id: 'free', label: 'Free' },
                 { id: 'cheap', label: 'Cheap' },
                 { id: 'subscription', label: 'Subscription' },
@@ -1043,6 +1099,7 @@ function ProvidersView({
             ).map((f) => {
               const count = filterCounts[f.id];
               const active = tierFilter === f.id;
+              const isAttention = f.id === 'attention';
               return (
                 <button
                   key={f.id}
@@ -1050,14 +1107,24 @@ function ProvidersView({
                   onClick={() => setTierFilter(f.id)}
                   className={`omni-press inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
                     active
-                      ? 'border-red-500/50 bg-red-500/12 text-red-200'
-                      : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                      ? isAttention
+                        ? 'border-orange-500/60 bg-orange-500/18 text-orange-200'
+                        : 'border-red-500/50 bg-red-500/12 text-red-200'
+                      : isAttention
+                        ? 'border-orange-500/35 bg-orange-500/10 text-orange-300 hover:border-orange-400/55'
+                        : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
                   }`}
                 >
                   <span>{f.label}</span>
                   <span
-                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
-                      active ? 'bg-red-500/25 text-red-100' : 'bg-zinc-800/90 text-zinc-500'
+                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
+                      active
+                        ? isAttention
+                          ? 'bg-orange-500/30 text-orange-100'
+                          : 'bg-red-500/25 text-red-100'
+                        : isAttention
+                          ? 'bg-orange-500/20 text-orange-200'
+                          : 'bg-zinc-800/90 text-zinc-500'
                     }`}
                   >
                     {count}
@@ -1066,126 +1133,36 @@ function ProvidersView({
               );
             })}
           </div>
-          <span className="font-mono text-[11px] text-zinc-500">
-            Showing {sorted.length} of {providers.length} providers
-          </span>
+
+          <div className="flex items-center gap-3">
+            {connections.length > 0 && (
+              <button
+                type="button"
+                disabled={globalTesting}
+                onClick={() => void handleGlobalTestAll()}
+                className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20 disabled:cursor-wait disabled:opacity-70"
+              >
+                {globalTesting ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin text-emerald-300" />
+                    Testing ({connections.length})...
+                  </>
+                ) : (
+                  <>
+                    <Zap className="h-3 w-3 text-emerald-300" />
+                    Test All ({connections.length})
+                  </>
+                )}
+              </button>
+            )}
+            <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+              {sorted.length} of {providers.length} providers
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* Connected Accounts Deck */}
-      {connections.length > 0 && (
-        <div className="rounded-2xl border border-zinc-800/90 bg-zinc-900/50 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setAccountsCollapsed((v) => !v)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-300 hover:text-zinc-100"
-              >
-                <ChevronDown
-                  className={`h-3.5 w-3.5 text-zinc-400 transition-transform duration-200 ${
-                    accountsCollapsed ? '-rotate-90' : ''
-                  }`}
-                />
-                Connected Accounts ({connections.length})
-              </button>
-              <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                {connectionHealthSummary.healthy > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                    {connectionHealthSummary.healthy} healthy
-                  </span>
-                )}
-                {connectionHealthSummary.degraded > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-orange-400/40 bg-orange-500/15 px-2 py-0.5 text-orange-300">
-                    <span className="h-1.5 w-1.5 rounded-full bg-orange-400" />
-                    {connectionHealthSummary.degraded} degraded
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              {connectionHealthSummary.providerCount > 1 && !accountsCollapsed && (
-                <button
-                  type="button"
-                  onClick={() => setGroupAccounts((v) => !v)}
-                  className={`omni-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    groupAccounts
-                      ? 'border-red-500/45 bg-red-500/15 text-red-200'
-                      : 'border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
-                  }`}
-                >
-                  <Layers className="h-3 w-3" />
-                  {groupAccounts ? 'Grouped' : 'Group'}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  if (accountsCollapsed) setAccountsCollapsed(false);
-                  setTestAllTick((t) => t + 1);
-                }}
-                className="omni-press inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:border-emerald-400/60 hover:bg-emerald-500/20"
-              >
-                <Zap className="h-3 w-3 text-emerald-300" />
-                Test All
-              </button>
-            </div>
-          </div>
-
-          <AnimatePresence initial={false}>
-            {!accountsCollapsed && (
-              <motion.div
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: 'auto', opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={{ duration: 0.24, ease: [0.23, 1, 0.32, 1] }}
-                className="overflow-hidden"
-              >
-                {groupAccounts && connectionHealthSummary.providerCount > 1 ? (
-                  <div className="mt-3.5 space-y-3.5">
-                    {groupedConnections.map(([pid, list], gIdx) => (
-                      <div key={pid} className="space-y-2">
-                        <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-400">
-                          <span className="font-semibold text-zinc-200">{providerNameById.get(pid) ?? pid}</span>
-                          <span className="text-zinc-600">·</span>
-                          <span>{list.length} {list.length === 1 ? 'account' : 'accounts'}</span>
-                        </div>
-                        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
-                          {list.map((c, idx) => (
-                            <ConnectedAccountCard
-                              key={c.id}
-                              connection={c}
-                              onRefresh={onRefresh}
-                              testTrigger={testAllTick}
-                              testDelayMs={(gIdx * 3 + idx) * 140}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
-                    {connections.map((c, idx) => (
-                      <ConnectedAccountCard
-                        key={c.id}
-                        connection={c}
-                        onRefresh={onRefresh}
-                        testTrigger={testAllTick}
-                        testDelayMs={idx * 140}
-                      />
-                    ))}
-                  </div>
-                )}
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
-      )}
-
-      {/* Provider Store Grid with Signature Animated Emblems & Unique Per-Provider Glow */}
+      {/* Unified Provider Grid — Connected accounts live inside each Provider Card */}
       {sorted.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/35 py-12 text-center">
           <p className="text-sm font-medium text-zinc-300">No providers match your current filter</p>
@@ -1203,81 +1180,42 @@ function ProvidersView({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {sorted.map((p, idx) => (
-            <ProviderCard
-              key={p.manifest.id}
-              provider={p}
-              index={idx}
-              onConnect={() => {
-                const defaults: Record<string, string> = {};
-                for (const f of p.manifest.authFields) {
-                  if (f.default != null) defaults[f.name] = String(f.default);
-                }
-                setFields(defaults);
-                setLabel(`${p.manifest.name} #${p.accountsCount + 1}`);
-                setAddingProvider(p);
-              }}
-            />
-          ))}
+          {sorted.map((p, idx) => {
+            const pConns = connectionsByProvider.get(p.manifest.id) ?? [];
+            const flash = providerFlashes[p.manifest.id];
+            return (
+              <ProviderCard
+                key={p.manifest.id}
+                provider={p}
+                index={idx}
+                connections={pConns}
+                isSelected={drawerState?.providerId === p.manifest.id}
+                isTesting={testingProviders.has(p.manifest.id)}
+                flashSignal={flash?.signal ?? 0}
+                flashTone={flash?.tone ?? 'emerald'}
+                onManage={() => setDrawerState({ providerId: p.manifest.id, showAdd: false })}
+                onQuickAdd={() => setDrawerState({ providerId: p.manifest.id, showAdd: true })}
+              />
+            );
+          })}
         </div>
       )}
 
-      {/* Add Account Modal (Auto-Generated from Provider Schema) */}
-      {addingProvider && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950 p-5">
-            <h3 className="text-sm font-semibold text-zinc-100">Connect {addingProvider.manifest.name}</h3>
-            <p className="mt-0.5 text-xs text-zinc-400">Credentials are encrypted with AES-256-GCM at rest.</p>
-            <div className="mt-4 space-y-3">
-              <div>
-                <label className="text-[11px] text-zinc-400">Account Label</label>
-                <input
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs outline-none focus:border-red-500"
-                />
-              </div>
-              {addingProvider.manifest.authFields.map((f) => (
-                <div key={f.name}>
-                  <label className="text-[11px] text-zinc-400">{f.label}</label>
-                  {f.type === 'select' && f.options ? (
-                    <select
-                      value={fields[f.name] ?? String(f.default ?? '')}
-                      onChange={(e) => setFields((prev) => ({ ...prev, [f.name]: e.target.value }))}
-                      className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs outline-none"
-                    >
-                      {f.options.map((o) => (
-                        <option key={o.value} value={o.value}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type={f.type === 'secret' ? 'password' : 'text'}
-                      placeholder={f.placeholder}
-                      value={fields[f.name] ?? ''}
-                      onChange={(e) => setFields((prev) => ({ ...prev, [f.name]: e.target.value }))}
-                      className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs outline-none focus:border-red-500"
-                    />
-                  )}
-                </div>
-              ))}
-            </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button onClick={() => setAddingProvider(null)} className="rounded-lg px-3 py-1.5 text-xs text-zinc-400">
-                Cancel
-              </button>
-              <button
-                onClick={handleSaveAccount}
-                className="omni-press rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-red-500"
-              >
-                Save Account
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Slide-Over Provider Account Manager Drawer */}
+      <AnimatePresence>
+        {activeDrawerProvider && drawerState && (
+          <ProviderAccountDrawer
+            key={activeDrawerProvider.manifest.id}
+            provider={activeDrawerProvider}
+            providerIndex={activeDrawerIndex}
+            connections={connectionsByProvider.get(activeDrawerProvider.manifest.id) ?? []}
+            initialShowAdd={drawerState.showAdd}
+            onClose={() => setDrawerState(null)}
+            onRefresh={onRefresh}
+            onAccountEvent={triggerProviderFlash}
+          />
+        )}
+      </AnimatePresence>
 
       {/* Add Custom YAML Plugin Modal */}
       {yamlModal && (
