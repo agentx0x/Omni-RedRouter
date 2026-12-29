@@ -120,22 +120,167 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+export interface ExecCandidate {
+  label: string;
+  cmd: string;
+  args: string[];
+}
+
+function quotePosixArg(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+export function isSpawnExecutionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = e.code;
+  if (
+    code === 'ENOEXEC' ||
+    code === 'ENOENT' ||
+    code === 'EACCES' ||
+    code === 'EINVAL' ||
+    code === 'UNKNOWN' ||
+    code === 126 ||
+    code === 127
+  ) {
+    return true;
+  }
+  const msg = typeof e.message === 'string' ? e.message : '';
+  return /\b(ENOEXEC|ENOENT|EACCES|EINVAL|not recognized as an internal or external command|command not found|Exec format error)\b/i.test(
+    msg
+  );
+}
+
+export function buildPnpmCandidates(
+  args: string[],
+  opts: {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    execPath?: string;
+    existsSync?: (p: string) => boolean;
+  } = {}
+): ExecCandidate[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const execPath = opts.execPath ?? process.execPath;
+  const exists = opts.existsSync ?? fs.existsSync;
+  const isWin = platform === 'win32';
+  const comSpec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+  const candidates: ExecCandidate[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (c: ExecCandidate) => {
+    const key = `${c.cmd}\0${c.args.join('\0')}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(c);
+    }
+  };
+
+  // 1. Prefer the exact pnpm entrypoint that launched this process (`npm_execpath`)
+  const npmExec = env.npm_execpath?.trim();
+  if (npmExec && /pnpm/i.test(path.basename(npmExec)) && exists(npmExec)) {
+    if (/\.(c|m)?js$/i.test(npmExec)) {
+      pushUnique({ label: 'node(npm_execpath)', cmd: execPath, args: [npmExec, ...args] });
+    } else if (isWin && /\.(cmd|bat)$/i.test(npmExec)) {
+      pushUnique({ label: 'cmd(npm_execpath)', cmd: comSpec, args: ['/d', '/c', npmExec, ...args] });
+    } else {
+      pushUnique({ label: 'npm_execpath', cmd: npmExec, args });
+    }
+  }
+
+  // 2. Locate `pnpm.cjs` relative to Node's prefix or APPDATA/PNPM_HOME and run directly via Node (immune to ENOEXEC)
+  const nodeDir = path.dirname(execPath);
+  const jsCandidates = [
+    path.resolve(nodeDir, '../lib/node_modules/pnpm/bin/pnpm.cjs'),
+    path.resolve(nodeDir, 'node_modules/pnpm/bin/pnpm.cjs'),
+    ...(env.APPDATA ? [path.join(env.APPDATA, 'npm', 'node_modules', 'pnpm', 'bin', 'pnpm.cjs')] : []),
+    ...(env.PNPM_HOME ? [path.join(env.PNPM_HOME, 'pnpm.cjs')] : []),
+  ];
+  for (const cjs of jsCandidates) {
+    if (exists(cjs)) {
+      pushUnique({ label: `node(${path.basename(cjs)})`, cmd: execPath, args: [cjs, ...args] });
+    }
+  }
+
+  // 3. Direct `pnpm` binary / OS shell fallback (handles standalone pnpm.exe, pnpm.cmd, and POSIX shims)
+  if (isWin) {
+    pushUnique({ label: 'pnpm.exe', cmd: 'pnpm.exe', args });
+    pushUnique({ label: 'cmd(pnpm)', cmd: comSpec, args: ['/d', '/c', 'pnpm', ...args] });
+  } else {
+    pushUnique({ label: 'pnpm', cmd: 'pnpm', args });
+    const shCmd = ['pnpm', ...args].map(quotePosixArg).join(' ');
+    pushUnique({ label: 'sh(pnpm)', cmd: '/bin/sh', args: ['-lc', shCmd] });
+  }
+
+  // 4. Node-bundled corepack fallback (ships with Node.js 22+)
+  const corepackJs = [
+    path.resolve(nodeDir, '../lib/node_modules/corepack/dist/corepack.js'),
+    path.resolve(nodeDir, 'node_modules/corepack/dist/corepack.js'),
+  ];
+  for (const cp of corepackJs) {
+    if (exists(cp)) {
+      pushUnique({ label: 'node(corepack)', cmd: execPath, args: [cp, 'pnpm', ...args] });
+    }
+  }
+  if (isWin) {
+    pushUnique({ label: 'cmd(corepack)', cmd: comSpec, args: ['/d', '/c', 'corepack', 'pnpm', ...args] });
+    pushUnique({ label: 'cmd(npx)', cmd: comSpec, args: ['/d', '/c', 'npx', '--yes', 'pnpm', ...args] });
+  } else {
+    pushUnique({ label: 'corepack', cmd: 'corepack', args: ['pnpm', ...args] });
+    pushUnique({ label: 'npx(pnpm)', cmd: 'npx', args: ['--yes', 'pnpm', ...args] });
+  }
+
+  return candidates;
+}
+
+async function execOne(
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; timeoutMs?: number }
+): Promise<ExecCommandResult> {
+  const { stdout, stderr } = await execFileAsync(cmd, args, {
+    cwd: opts.cwd,
+    timeout: opts.timeoutMs ?? 180_000,
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+    shell: false,
+  });
+  return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+}
+
 async function defaultExecImpl(
   cmd: string,
   args: string[],
   opts: { cwd: string; timeoutMs?: number }
 ): Promise<ExecCommandResult> {
-  const isWin = process.platform === 'win32';
-  const useShell = isWin && (cmd === 'pnpm' || cmd.endsWith('.cmd'));
-  const resolvedCmd = useShell ? 'pnpm.cmd' : cmd;
-  const { stdout, stderr } = await execFileAsync(resolvedCmd, args, {
-    cwd: opts.cwd,
-    timeout: opts.timeoutMs ?? 180_000,
-    maxBuffer: 10 * 1024 * 1024,
-    windowsHide: true,
-    shell: useShell,
-  });
-  return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+  if (cmd === 'pnpm') {
+    const candidates = buildPnpmCandidates(args);
+    let lastErr: unknown = null;
+    for (const candidate of candidates) {
+      try {
+        return await execOne(candidate.cmd, candidate.args, opts);
+      } catch (err) {
+        if (!isSpawnExecutionError(err)) {
+          throw err;
+        }
+        lastErr = err;
+      }
+    }
+    const detail = lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'unknown error');
+    const wrapped = new Error(
+      `Could not execute pnpm (${detail}). Ensure pnpm is installed for this OS/architecture (e.g. "npm i -g pnpm" or "corepack enable pnpm").`
+    ) as Error & { code?: string };
+    wrapped.code = 'ENOEXEC';
+    throw wrapped;
+  }
+
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd)) {
+    const comSpec = process.env.ComSpec || process.env.COMSPEC || 'cmd.exe';
+    return execOne(comSpec, ['/d', '/c', cmd, ...args], opts);
+  }
+
+  return execOne(cmd, args, opts);
 }
 
 function createInitialSteps(): UpdateStepState[] {
@@ -724,21 +869,64 @@ export class UpdateService {
       didPull = true;
       this.updateStep('pulling', 'done');
 
-      // Step 4: Install dependencies
+      // Step 4: Install dependencies (skip cleanly if no package manifest / lockfile changed and node_modules exists)
       this.updateStep('installing', 'running');
-      this.setPhase('installing', 'Installing updated workspace dependencies (pnpm install)...');
-      try {
-        await this.execImpl('pnpm', ['install', '--frozen-lockfile'], { cwd: this.repoRoot, timeoutMs: 300_000 });
-      } catch {
-        this.setPhase('installing', 'Lockfile changed; running pnpm install...');
-        await this.execImpl('pnpm', ['install'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+      let shouldInstallDeps = true;
+      if (previousCommit && fs.existsSync(path.join(this.repoRoot, 'node_modules'))) {
+        try {
+          const diffRes = await this.execImpl('git', ['diff', '--name-only', previousCommit, 'HEAD'], {
+            cwd: this.repoRoot,
+            timeoutMs: 15_000,
+          });
+          const changedFiles = diffRes.stdout
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const depManifestChanged = changedFiles.some((f) =>
+            /(^|\/)(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml)$/.test(f)
+          );
+          if (changedFiles.length > 0 && !depManifestChanged) {
+            shouldInstallDeps = false;
+            this.setPhase('installing', 'Dependencies unchanged; skipped pnpm install.');
+          }
+        } catch {
+          // Fall back to running pnpm install if git diff check fails
+        }
+      }
+
+      if (shouldInstallDeps) {
+        this.setPhase('installing', 'Installing updated workspace dependencies (pnpm install)...');
+        try {
+          await this.execImpl('pnpm', ['install', '--frozen-lockfile'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+        } catch (err) {
+          if (isSpawnExecutionError(err)) {
+            throw err;
+          }
+          this.setPhase('installing', 'Lockfile changed; running pnpm install...');
+          await this.execImpl('pnpm', ['install'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+        }
       }
       this.updateStep('installing', 'done');
 
-      // Step 5: Build dashboard static assets
+      // Step 5: Build dashboard static assets (falls back to direct Node + vite.js if pnpm cannot spawn)
       this.updateStep('building', 'running');
       this.setPhase('building', 'Building updated dashboard bundle...');
-      await this.execImpl('pnpm', ['--filter', '@omni/dashboard', 'build'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+      try {
+        await this.execImpl('pnpm', ['--filter', '@omni/dashboard', 'build'], { cwd: this.repoRoot, timeoutMs: 300_000 });
+      } catch (err) {
+        const dashDir = path.join(this.repoRoot, 'apps', 'dashboard');
+        const viteBins = [
+          path.join(dashDir, 'node_modules', 'vite', 'bin', 'vite.js'),
+          path.join(this.repoRoot, 'node_modules', 'vite', 'bin', 'vite.js'),
+        ];
+        const viteBin = viteBins.find((p) => fs.existsSync(p));
+        if (isSpawnExecutionError(err) && viteBin) {
+          this.setPhase('building', 'pnpm unavailable; building dashboard directly with Node + Vite...');
+          await this.execImpl(process.execPath, [viteBin, 'build'], { cwd: dashDir, timeoutMs: 300_000 });
+        } else {
+          throw err;
+        }
+      }
       this.updateStep('building', 'done');
 
       // Step 6: Graceful restart

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createGatewayApp } from '../src/app.ts';
 import { OmniRuntime } from '../src/runtime.ts';
-import { compareSemver, type ExecCommandFn } from '../src/updater.ts';
+import { buildPnpmCandidates, compareSemver, isSpawnExecutionError, type ExecCommandFn } from '../src/updater.ts';
 
 async function authCookie(app: ReturnType<typeof createGatewayApp>): Promise<string> {
   const res = await app.request('/api/auth/setup', {
@@ -23,6 +23,37 @@ describe('@omni/gateway self-update & account portability', () => {
     expect(compareSemver('0.1.0-beta.1', '0.1.0')).toBe(-1);
     expect(compareSemver('0.1.0', '0.1.0-beta.1')).toBe(1);
     expect(compareSemver('0.1.0', '0.2.0')).toBe(-1);
+  });
+
+  it('builds ENOEXEC-safe pnpm candidates preferring node(pnpm.cjs), POSIX shell, corepack, and npx', () => {
+    const linuxCandidates = buildPnpmCandidates(['install', '--frozen-lockfile'], {
+      platform: 'linux',
+      execPath: '/usr/local/bin/node',
+      env: { npm_execpath: '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs' },
+      existsSync: (p) => p.endsWith('pnpm.cjs') || p.endsWith('corepack.js'),
+    });
+    expect(linuxCandidates[0]?.cmd).toBe('/usr/local/bin/node');
+    expect(linuxCandidates[0]?.args).toEqual([
+      '/usr/local/lib/node_modules/pnpm/bin/pnpm.cjs',
+      'install',
+      '--frozen-lockfile',
+    ]);
+    expect(linuxCandidates.some((c) => c.cmd === '/bin/sh' && c.args[0] === '-lc')).toBe(true);
+    expect(linuxCandidates.some((c) => c.cmd === 'corepack')).toBe(true);
+    expect(linuxCandidates.some((c) => c.cmd === 'npx')).toBe(true);
+
+    const winCandidates = buildPnpmCandidates(['install'], {
+      platform: 'win32',
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      env: { ComSpec: 'C:\\WINDOWS\\system32\\cmd.exe', APPDATA: 'C:\\Users\\dev\\AppData\\Roaming' },
+      existsSync: () => false,
+    });
+    expect(winCandidates[0]?.cmd).toBe('pnpm.exe');
+    expect(winCandidates[1]?.cmd).toBe('C:\\WINDOWS\\system32\\cmd.exe');
+    expect(winCandidates[1]?.args).toEqual(['/d', '/c', 'pnpm', 'install']);
+
+    expect(isSpawnExecutionError(Object.assign(new Error('spawn ENOEXEC'), { code: 'ENOEXEC' }))).toBe(true);
+    expect(isSpawnExecutionError(Object.assign(new Error('Command failed'), { code: 1 }))).toBe(false);
   });
 
   it('detects newer GitHub Release first with release notes, and supports dismiss/snooze', async () => {
