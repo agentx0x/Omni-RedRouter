@@ -68,12 +68,12 @@ docs/                 # Technical design guide (DESIGN.md), plans, screenshots
 
 ## 6. Current Baseline (`v0.3.0-dev` — `main`)
 
-> Last updated: 2026-12-29 · Baseline commit: `5fc84a0`
+> Last updated: 2026-12-29 · Baseline commit: `c53bdb1`
 
 - **Build & Test Health**:
   - `pnpm typecheck`: passing across all 10 workspaces (`apps/*`, `packages/*`, `providers/*`).
   - `pnpm test`: **15/15 Vitest suites passing (44 tests)** covering SDK, DB, portable passphrase crypto & cross-machine export/import, atomic SQLite snapshots, core routing/budgets/per-account model failover/429 hard stops/learned 429 inference/hydration/resets, pure-Node HTTP & RFC 1928/1929 SOCKS5 outbound proxy pools, surfaces, middleware, WorkBuddy, Inferway, builtin catalog, GitHub updater/rollback, zero-bypass security/RBAC/2FA/SSRF/split-plane tunnels, CLI `.bak` config writers, and gateway E2E (Chat, Embeddings, Images, Audio TTS/STT).
-  - Dashboard bundle: lean production build (~81.5 kB CSS, ~837 kB JS) with zero native C++ addons.
+  - Dashboard bundle: lean production build (~89.8 kB CSS, ~853 kB JS) with zero native C++ addons.
   - Runtime footprint: ~85–120 MB RSS on Node.js 22.5+ with native `node:sqlite` WAL mode.
 - **Zero-Bypass Security & Access Control (`apps/gateway/src/security.ts`, `packages/db/src/crypto.ts`)**:
   - Default-deny authentication + RBAC (`viewer` / `operator` / `admin`) on all `/api/admin/*` routes and `/api/admin/events` SSE, with last-admin delete protection and first-run one-time `setupToken` for remote/headless deployments.
@@ -89,9 +89,9 @@ docs/                 # Technical design guide (DESIGN.md), plans, screenshots
   - Self-Update Engine (`apps/gateway/src/updater.ts`) with atomic SQLite `VACUUM INTO` pre-update backups & automatic rollback, plus Portable Passphrase-Encrypted Export/Import (`omni-p1:...`).
   - Developer CLI (`apps/cli`): `omni configure <claude-code|codex|workbuddy|cursor|cline>` (`.bak`-backed), `omni tunnel`, `omni export/import`, `omni update`, `omni create/test provider`, `omni health`.
 - **Dashboard Command Center (`apps/dashboard`)**:
-  - **AuthGate & Shell**: First-run Setup Wizard & 2FA-capable Login Screen, sidebar user badge + Sign out, Light/Dark/System theme toggle, `FROZEN` pill, live SSE pause/resume, `⌘K` command palette, `UpdateBeacon`, and mobile drawer.
+  - **AuthGate & Shell**: Apex Bypass brand mark (`OmniBrandMark.tsx`) + adaptive SVG favicon, First-run Setup Wizard & 2FA-capable Login Screen, sidebar user badge + Sign out, Light/Dark/System theme toggle, `FROZEN` pill, live SSE pause/resume, `⌘K` command palette, `UpdateBeacon`, and mobile drawer.
   - **Overview**: Flat 24h KPI cards, Traffic River, Account Quota Rings with projected exhaustion countdowns & `Inferred` badges, Recent Requests + Attempt Waterfall + Playground Replay, and Token Limits summary.
-  - **Providers & Plugins**: Connected Accounts deck with inline gradient test glow, staggered `Test All`, per-account **Proxy** badge & inline encrypted proxy pool editor/tester, 12-emblem procedural SVG engine, Import/Export modal, and YAML hot-load.
+  - **Providers & Plugins (`ProviderCard.tsx`, `ProviderAccountDrawer.tsx`, `ConnectedAccountCard.tsx`)**: Unified Provider Cards with pool-depth gradient lighting, one-shot flash sweeps on add/test, live health pips (`● ● ●`), smart degraded-first sorting, slim filter bar (`Needs attention` + global `Test All`), and a right-side Slide-Over Account Manager Drawer with inline collapsible Add Account form, drawer search (6+ accounts), per-account Pause/Resume, inline Priority editing, Quota Sync, encrypted Proxy pool editor/tester, 2-step Remove, 12-emblem procedural SVG engine, Import/Export modal, and YAML hot-load.
   - **Routes & Combos / Endpoints & Keys / Token Limits / Translator IR**: Visual pipeline + dry-run simulator, OpenAI/Anthropic/Dual endpoints + **Local | Tunnel HTTPS** snippet switcher, Hard Token Limits studio with Auto-Failover Pool Order strips, and 4-format Translator IR workbench.
   - **Multimodal Playground Studio (`PlaygroundView.tsx`, `MultimodalStudioPanel.tsx`)**: **Chat & Vision** (up to 4 image attachments across OpenAI/Anthropic/Responses/Gemini), **Images** (inline preview & save), **Embeddings** (dimensions + cosine similarity), **Audio** (inline TTS `<audio>` player + STT upload), plus Pre-Flight dry-run, Raw Wire, and cURL tabs.
   - **Settings & Ops (`SettingsView.tsx`, `TunnelPanel.tsx`, `SecurityCenterPanel.tsx`)**: Remote Access & Safe Tunnels (Cloudflare + Tailscale), Security & Zero-Bypass Policy (Split-Plane, Allowed Hosts, TOTP 2FA enrollment, active sessions revoke, live Audit Log), System Updates, Portable Export/Import, RBAC users, Alert Webhooks, Cache meter, MCP Ping, and `/metrics` preview.
@@ -102,6 +102,7 @@ docs/                 # Technical design guide (DESIGN.md), plans, screenshots
 - **Pre-Upstream PII & Secret Redaction Middleware (`@omni/middleware`)**: Per-endpoint opt-in scanner that masks leaked API keys, JWTs, private keys, emails, and PII before prompts/tool outputs reach third-party providers.
 - **Unified Web Search & Fetch Surfaces**: Route `/v1/search` (Tavily, Brave, Serper, Exa, SearXNG) and SSRF-guarded `/v1/web/fetch` (clean Markdown extraction) through multi-account failover pools, budgets, and the `/mcp` bridge.
 - **Headroom External Compression Hook**: Optional fail-open Headroom `/v1/compress` hook in `@omni/middleware`.
+- **Drawer Bulk Pool Actions & Inline OAuth Polling**: Batch pause/resume, drag-to-reorder failover priority, and live OAuth device/browser polling directly inside `ProviderAccountDrawer`.
 - **CI & Automated Release Pipeline**: GitHub Actions workflows for PR typecheck/test/build verification and tagged GitHub Release + multi-arch Docker image publishing.
 
 ### Phase 2 — Advanced Routing & Observability (`v0.4`)
