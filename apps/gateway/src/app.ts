@@ -2111,6 +2111,11 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       const windows = runtime.budget.getScopeStatuses(`account:${conn.id}`, now);
       const snapshots = runtime.repos.listQuotaSnapshots(conn.id);
       const maxUtil = windows.length > 0 ? Math.max(...windows.map((w) => w.utilization)) : 0;
+      const projectedExhaustionAt =
+        windows
+          .map((w) => w.projectedExhaustionAt)
+          .filter((p): p is number => typeof p === 'number' && p > now)
+          .sort((a, z) => a - z)[0] ?? null;
       return {
         id: conn.id,
         providerId: conn.providerId,
@@ -2121,6 +2126,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         lastError: conn.lastError,
         utilization: Math.min(1, maxUtil),
         isDraining: windows.some((w) => w.isDraining),
+        inferred: windows.some((w) => w.inferred === true),
+        projectedExhaustionAt,
         windows,
         snapshots,
       };

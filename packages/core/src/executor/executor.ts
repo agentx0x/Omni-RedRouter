@@ -334,6 +334,18 @@ export async function* executePlan(params: {
         attemptErr.message,
         attemptErr.retryAfterMs
       );
+      if (attemptErr.errorClass === 'rate_limit' || attemptErr.errorClass === 'quota_exhausted') {
+        const acctScope = `account:${cand.connection.id}`;
+        params.budget.recordInferredExhaustion(acctScope);
+        params.eventBus?.emit({
+          type: 'quota.update',
+          ts: Date.now(),
+          connectionId: cand.connection.id,
+          providerId: cand.providerId,
+          utilization: Math.min(1, params.budget.getMaxUtilization(acctScope)),
+          isDraining: true,
+        });
+      }
       attempts.push({
         ord: attempts.length + 1,
         connectionId: cand.connection.id,

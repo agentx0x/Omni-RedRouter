@@ -8,6 +8,8 @@ export function QuotaRing({
   utilization,
   isDraining,
   resetAt,
+  projectedExhaustionAt,
+  inferred,
   status,
 }: {
   label: string;
@@ -15,6 +17,8 @@ export function QuotaRing({
   utilization: number;
   isDraining: boolean;
   resetAt: number | null;
+  projectedExhaustionAt?: number | null;
+  inferred?: boolean;
   status: string;
 }) {
   const pct = Math.min(100, Math.max(0, Math.round(utilization * 100)));
@@ -27,6 +31,11 @@ export function QuotaRing({
       : isDraining || pct >= 80
         ? '#f59e0b'
         : '#10b981';
+
+  const exhaustEta =
+    projectedExhaustionAt && projectedExhaustionAt > Date.now()
+      ? formatCountdown(projectedExhaustionAt)
+      : null;
 
   return (
     <div className="flex items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2.5 transition-colors hover:border-zinc-700">
@@ -67,12 +76,25 @@ export function QuotaRing({
               Draining
             </span>
           )}
+          {inferred && (
+            <span
+              title="Learned from upstream 429 rate-limit response"
+              className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300"
+            >
+              Inferred
+            </span>
+          )}
         </div>
         <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
           <span className="min-w-0 truncate font-mono text-zinc-500">{providerId}</span>
-          <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap tabular-nums font-mono text-[10.5px] text-zinc-400">
+          <span
+            title={exhaustEta ? `Projected exhaustion in ~${exhaustEta}` : 'Window reset countdown'}
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap tabular-nums font-mono text-[10.5px] ${
+              exhaustEta && (isDraining || pct >= 70) ? 'text-amber-300' : 'text-zinc-400'
+            }`}
+          >
             <Clock className="h-3 w-3 text-zinc-500" />
-            {formatCountdown(resetAt)}
+            {exhaustEta ? `~${exhaustEta} left` : formatCountdown(resetAt)}
           </span>
         </div>
       </div>

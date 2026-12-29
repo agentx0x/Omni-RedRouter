@@ -514,6 +514,8 @@ export default function App() {
                           utilization={c.utilization}
                           isDraining={c.isDraining}
                           resetAt={c.windows[0]?.resetAt ?? null}
+                          projectedExhaustionAt={c.projectedExhaustionAt ?? null}
+                          inferred={c.inferred}
                           status={c.status}
                         />
                       ))

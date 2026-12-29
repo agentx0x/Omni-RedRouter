@@ -103,6 +103,8 @@ export interface OverviewData {
     lastError: string | null;
     utilization: number;
     isDraining: boolean;
+    inferred?: boolean;
+    projectedExhaustionAt?: number | null;
     windows: Array<{
       windowId: string;
       kind: string;
@@ -113,6 +115,8 @@ export interface OverviewData {
       utilization: number;
       resetAt: number | null;
       isDraining: boolean;
+      inferred?: boolean;
+      projectedExhaustionAt?: number | null;
     }>;
   }>;
   budgets: EnrichedBudgetItem[];

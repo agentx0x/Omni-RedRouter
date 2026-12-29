@@ -315,4 +315,24 @@ models:
     }
     expect(servedBy.length).toBe(3);
   });
+
+  it('learns inferred 5h quota ceiling on upstream 429 and surfaces inferred window status', () => {
+    const budget = new BudgetEngine();
+    const now = Date.now();
+    budget.seedUsage([
+      { scopeKey: 'account:c_inf', entry: { ts: now - 10 * 60_000, tokens: 12_000, requests: 1, usd: 0 } },
+      { scopeKey: 'account:c_inf', entry: { ts: now - 2 * 60_000, tokens: 13_000, requests: 1, usd: 0 } },
+    ]);
+
+    const learned = budget.recordInferredExhaustion('account:c_inf', now);
+    expect(learned).toBe(25_000);
+
+    const statuses = budget.getScopeStatuses('account:c_inf', now);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]?.windowId).toBe('inferred-5h');
+    expect(statuses[0]?.inferred).toBe(true);
+    expect(statuses[0]?.limit).toBe(25_000);
+    expect(statuses[0]?.utilization).toBe(1);
+    expect(statuses[0]?.isDraining).toBe(true);
+  });
 });

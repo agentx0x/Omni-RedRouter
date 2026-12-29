@@ -404,6 +404,38 @@ export class BudgetEngine {
         });
       }
     }
+
+    // Surface learned 429 inferred quota window when no explicit token window is present (expires after 24h)
+    const inferred = this.inferredLimits.get(scopeKey);
+    if (inferred && now - inferred.recordedAt <= 24 * 3600_000 && !out.some((w) => w.unit === 'tokens')) {
+      const periodMs = 5 * 3600_000;
+      const floor = this.resetFloors.get(scopeKey) ?? 0;
+      const effectiveStart = Math.max(now - periodMs, floor);
+      const used = (this.history.get(scopeKey) ?? [])
+        .filter((e) => e.ts >= effectiveStart)
+        .reduce((s, e) => s + e.tokens, 0);
+      const remaining = Math.max(0, inferred.limit - used);
+      const util = inferred.limit > 0 ? used / inferred.limit : 0;
+      const proj = this.projectExhaustionAt(scopeKey, remaining, 'tokens', now);
+      out.push({
+        scopeKey,
+        windowId: 'inferred-5h',
+        kind: 'rolling',
+        unit: 'tokens',
+        mode: 'soft',
+        used,
+        reserved: 0,
+        remaining,
+        limit: inferred.limit,
+        utilization: util,
+        resetAt: inferred.recordedAt + periodMs,
+        isDraining: util >= 0.85,
+        isCapped: false,
+        projectedExhaustionAt: proj,
+        inferred: true,
+      });
+    }
+
     return out;
   }
 
