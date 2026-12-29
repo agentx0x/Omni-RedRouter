@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createGatewayApp } from '../src/app.ts';
 import { OmniRuntime } from '../src/runtime.ts';
-import { buildPnpmCandidates, compareSemver, isSpawnExecutionError, type ExecCommandFn } from '../src/updater.ts';
+import { buildPnpmCandidates, compareSemver, isSpawnExecutionError, parseGitLsRemote, type ExecCommandFn } from '../src/updater.ts';
 
 async function authCookie(app: ReturnType<typeof createGatewayApp>): Promise<string> {
   const res = await app.request('/api/auth/setup', {
@@ -261,6 +261,107 @@ describe('@omni/gateway self-update & account portability', () => {
     expect(st.check?.updateAvailable).toBe(true);
     expect(st.check?.latestRef).toBe('eee3333');
     expect(emitted).toContain('eee3333');
+
+    runtime.close();
+  });
+
+  it('uses git ls-remote with zero GitHub REST API calls when up-to-date and survives API 403 rate limits cleanly', async () => {
+    const parsed = parseGitLsRemote(
+      [
+        '7e4747c111111111111111111111111111111111\trefs/heads/main',
+        '1111111111111111111111111111111111111111\trefs/tags/v0.1.0',
+        '2222222222222222222222222222222222222222\trefs/tags/v0.2.0',
+        '3333333333333333333333333333333333333333\trefs/tags/v0.2.0^{}',
+        '4444444444444444444444444444444444444444\trefs/tags/not-a-semver-tag',
+      ].join('\n'),
+      'main'
+    );
+    expect(parsed.branchSha).toBe('7e4747c111111111111111111111111111111111');
+    expect(parsed.latestTag).toBe('v0.2.0');
+
+    let fetchCalls = 0;
+    let remoteMainSha = '1111111222222222222222222222222222222222';
+    const rateLimitedFetch: typeof globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+        status: 403,
+        headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 1800) },
+      });
+    };
+
+    const mockExec: ExecCommandFn = async (_cmd, args) => {
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return { stdout: '1111111222222222222222222222222222222222\n', stderr: '' };
+      }
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { stdout: 'main\n', stderr: '' };
+      if (args[0] === 'ls-remote') {
+        return { stdout: `${remoteMainSha}\trefs/heads/main\n`, stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    const runtime = new OmniRuntime({
+      dataDir: ':memory:',
+      watchPlugins: false,
+      fetchImpl: rateLimitedFetch,
+      updateExecImpl: mockExec,
+      installModeOverride: 'git',
+    });
+
+    // 1. Up-to-date: zero calls to api.github.com and no error
+    const upToDate = await runtime.updater.checkForUpdates({ force: true });
+    expect(upToDate.updateAvailable).toBe(false);
+    expect(upToDate.error).toBeNull();
+    expect(fetchCalls).toBe(0);
+
+    // 2. New commit pushed on origin/main while api.github.com is 403 rate-limited: still detects update cleanly with error=null
+    remoteMainSha = '9999999888888888888888888888888888888888';
+    const hasUpdate = await runtime.updater.checkForUpdates({ force: true });
+    expect(hasUpdate.updateAvailable).toBe(true);
+    expect(hasUpdate.channel).toBe('commits');
+    expect(hasUpdate.latestRef).toBe('9999999');
+    expect(hasUpdate.error).toBeNull();
+
+    // 3. Subsequent check during rate-limit cooldown skips api.github.com completely
+    const callsBefore = fetchCalls;
+    const secondCheck = await runtime.updater.checkForUpdates({ force: true });
+    expect(secondCheck.updateAvailable).toBe(true);
+    expect(secondCheck.error).toBeNull();
+    expect(fetchCalls).toBe(callsBefore);
+
+    runtime.close();
+  });
+
+  it('falls back to token-free GitHub web redirect in Docker mode when REST API is rate-limited', async () => {
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.startsWith('https://api.github.com/')) {
+        return new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+          status: 403,
+          headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 1800) },
+        });
+      }
+      if (url === 'https://github.com/agentx0x/Omni-RedRouter/releases/latest') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://github.com/agentx0x/Omni-RedRouter/releases/tag/v9.8.0' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const runtime = new OmniRuntime({
+      dataDir: ':memory:',
+      watchPlugins: false,
+      fetchImpl: mockFetch,
+      installModeOverride: 'docker',
+    });
+
+    const res = await runtime.updater.checkForUpdates({ force: true });
+    expect(res.updateAvailable).toBe(true);
+    expect(res.channel).toBe('release');
+    expect(res.latestRef).toBe('v9.8.0');
+    expect(res.error).toBeNull();
 
     runtime.close();
   });

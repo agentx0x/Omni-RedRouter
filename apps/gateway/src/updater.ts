@@ -310,6 +310,47 @@ function createIdleJob(): UpdateJobState {
   };
 }
 
+export interface GitLsRemoteSummary {
+  branchSha: string | null;
+  latestTag: string | null;
+  hasAnyRef: boolean;
+}
+
+export function parseGitLsRemote(stdout: string, branch = 'main'): GitLsRemoteSummary {
+  let branchSha: string | null = null;
+  const tags = new Set<string>();
+  let hasAnyRef = false;
+  const headRef = `refs/heads/${branch}`;
+  const semverTagRe = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    const sha = parts[0];
+    const ref = parts[1];
+    if (!sha || !ref || !/^[0-9a-f]{7,40}$/i.test(sha)) continue;
+    hasAnyRef = true;
+    if (ref === headRef) {
+      branchSha = sha;
+    } else if (ref.startsWith('refs/tags/')) {
+      const tag = ref.slice('refs/tags/'.length).replace(/\^\{\}$/, '');
+      if (semverTagRe.test(tag)) {
+        tags.add(tag);
+      }
+    }
+  }
+
+  let latestTag: string | null = null;
+  for (const tag of tags) {
+    if (!latestTag || compareSemver(tag, latestTag) > 0) {
+      latestTag = tag;
+    }
+  }
+
+  return { branchSha, latestTag, hasAnyRef };
+}
+
 interface GitHubComparePayload {
   status?: string;
   ahead_by?: number;
@@ -338,6 +379,7 @@ export class UpdateService {
   private releaseEtag: string | null = null;
   private cachedReleasePayload: Record<string, unknown> | null = null;
   private release404CheckedAt = 0;
+  private apiRateLimitResetAt = 0;
   private compareEtag: string | null = null;
   private cachedCompareCommit: string | null = null;
   private cachedComparePayload: GitHubComparePayload | null = null;
@@ -430,7 +472,7 @@ export class UpdateService {
     this.pollingActive = true;
     const envInterval = Number(process.env.OMNI_UPDATE_INTERVAL_MS);
     const defaultIntervalMs =
-      Number.isFinite(envInterval) && envInterval >= 60_000 ? envInterval : 15 * 60_000;
+      Number.isFinite(envInterval) && envInterval >= 60_000 ? envInterval : 60 * 60_000;
     const initialDelay = opts.initialDelayMs ?? 10_000;
     const intervalMs = opts.intervalMs ?? defaultIntervalMs;
 
@@ -463,15 +505,96 @@ export class UpdateService {
 
   /**
    * Non-blocking stale-while-revalidate refresh triggered when a client opens or focuses the dashboard.
-   * Safe against rate limits because GitHub conditional ETag (304 Not Modified) responses cost zero quota.
+   * Uses git ls-remote (zero REST API quota) for Git installs and ETag / redirect checks otherwise.
    */
-  triggerBackgroundRefreshIfStale(maxAgeMs = 5 * 60_000, opts: { allowWhenPollingInactive?: boolean } = {}): boolean {
+  triggerBackgroundRefreshIfStale(maxAgeMs = 30 * 60_000, opts: { allowWhenPollingInactive?: boolean } = {}): boolean {
     if (!this.pollingActive && !opts.allowWhenPollingInactive) return false;
     if (!this.isAutoCheckEnabled()) return false;
     if (this.checkInFlight) return false;
     if (this.lastCheck && Date.now() - this.lastCheck.checkedAt < maxAgeMs) return false;
     void this.checkForUpdates().catch(() => {});
     return true;
+  }
+
+  private isApiRateLimited(): boolean {
+    return this.apiRateLimitResetAt > Date.now();
+  }
+
+  private recordApiRateLimit(res: Response): boolean {
+    if (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0') {
+      const resetSec = Number.parseInt(res.headers.get('x-ratelimit-reset') ?? '', 10);
+      const resetMs = Number.isFinite(resetSec) && resetSec > 0 ? resetSec * 1000 : Date.now() + 15 * 60_000;
+      this.apiRateLimitResetAt = Math.max(resetMs, Date.now() + 60_000);
+      return true;
+    }
+    return false;
+  }
+
+  private async hasLocalCommit(sha: string): Promise<boolean> {
+    try {
+      const res = await this.execImpl('git', ['cat-file', '-t', sha], { cwd: this.repoRoot, timeoutMs: 5_000 });
+      return res.stdout.trim() === 'commit';
+    } catch {
+      return false;
+    }
+  }
+
+  private async checkRemoteViaGit(branch: string): Promise<GitLsRemoteSummary | null> {
+    try {
+      const res = await this.execImpl('git', ['ls-remote', '--heads', '--tags', 'origin'], {
+        cwd: this.repoRoot,
+        timeoutMs: 15_000,
+      });
+      const parsed = parseGitLsRemote(res.stdout, branch);
+      return parsed.hasAnyRef ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Token-free, zero-REST-API-quota release check using GitHub's web redirect on `/releases/latest`.
+   */
+  private async checkLatestReleaseViaWebRedirect(
+    currentVersion: string
+  ): Promise<{ resolved: boolean; latestTag: string | null }> {
+    try {
+      const webUrl = `https://github.com/${this.repoSlug}/releases/latest`;
+      const res = await this.fetchImpl(webUrl, {
+        method: 'HEAD',
+        redirect: 'manual',
+        headers: { 'User-Agent': `Omni-RedRouter/${currentVersion}` },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location') ?? '';
+        const tagMatch = location.match(/\/releases\/tag\/([^/?#]+)/i);
+        if (tagMatch?.[1]) {
+          return { resolved: true, latestTag: decodeURIComponent(tagMatch[1]).trim() };
+        }
+        if (/\/releases\/?$/i.test(location)) {
+          return { resolved: true, latestTag: null };
+        }
+      }
+      if (res.status === 404) {
+        return { resolved: true, latestTag: null };
+      }
+      return { resolved: false, latestTag: null };
+    } catch {
+      return { resolved: false, latestTag: null };
+    }
+  }
+
+  private emitUpdateAvailable(result: UpdateCheckResult): void {
+    if (!result.dismissed && result.latestRef && result.latestVersion && result.channel) {
+      this.eventBus.emit({
+        type: 'update.available',
+        ts: Date.now(),
+        latestRef: result.latestRef,
+        latestVersion: result.latestVersion,
+        channel: result.channel,
+        aheadBy: result.aheadBy,
+      });
+    }
   }
 
   private async getLocalGitInfo(installMode: InstallMode): Promise<{ commit: string | null; fullCommit: string | null; branch: string | null }> {
@@ -551,10 +674,180 @@ export class UpdateService {
     };
 
     try {
-      // 1. Check latest GitHub Release first (short negative-cache on 404 when not forced to save rate limit)
+      const targetBranch = 'main';
+
+      // 0. Zero-API-quota fast path for Git installs: `git ls-remote` does not use GitHub's 60 req/hr REST API limit.
+      if (installMode === 'git') {
+        const gitRemote = await this.checkRemoteViaGit(targetBranch);
+        if (gitRemote) {
+          // 0a. Newer semver tag detected via git ls-remote
+          if (gitRemote.latestTag && compareSemver(gitRemote.latestTag, currentVersion) > 0) {
+            const tag = gitRemote.latestTag;
+            const latestVer = tag.replace(/^v/i, '');
+            const result: UpdateCheckResult = {
+              ...base,
+              updateAvailable: true,
+              channel: 'release',
+              latestRef: tag,
+              latestVersion: latestVer,
+              title: tag,
+              releaseUrl: `https://github.com/${this.repoSlug}/releases/tag/${encodeURIComponent(tag)}`,
+              publishedAt: null,
+              releaseNotes: null,
+              aheadBy: 1,
+              dismissed: dismissedRef === tag,
+              error: null,
+            };
+
+            // Best-effort enrichment from GitHub REST API (never fails the check if rate-limited)
+            if (!this.isApiRateLimited()) {
+              try {
+                const relRes = await this.fetchImpl(
+                  `https://api.github.com/repos/${this.repoSlug}/releases/tags/${encodeURIComponent(tag)}`,
+                  { headers: this.githubHeaders(currentVersion) }
+                );
+                if (relRes.ok) {
+                  const releaseData = (await relRes.json()) as Record<string, unknown>;
+                  if (typeof releaseData.name === 'string' && releaseData.name.trim()) {
+                    result.title = releaseData.name.trim();
+                  }
+                  if (typeof releaseData.html_url === 'string') result.releaseUrl = releaseData.html_url;
+                  if (typeof releaseData.published_at === 'string') result.publishedAt = releaseData.published_at;
+                  if (typeof releaseData.body === 'string') result.releaseNotes = releaseData.body.trim();
+                } else {
+                  this.recordApiRateLimit(relRes);
+                }
+              } catch {
+                // Optional enrichment
+              }
+            }
+
+            if (gitInfo.fullCommit && !this.isApiRateLimited()) {
+              try {
+                const cmpRes = await this.fetchImpl(
+                  `https://api.github.com/repos/${this.repoSlug}/compare/${gitInfo.fullCommit}...${encodeURIComponent(tag)}`,
+                  { headers: this.githubHeaders(currentVersion) }
+                );
+                if (cmpRes.ok) {
+                  const cmp = (await cmpRes.json()) as GitHubComparePayload;
+                  if (typeof cmp.ahead_by === 'number' && cmp.ahead_by > 0) result.aheadBy = cmp.ahead_by;
+                  if (Array.isArray(cmp.commits)) {
+                    result.commits = cmp.commits
+                      .slice(-25)
+                      .reverse()
+                      .map((c) => ({
+                        sha: c.sha?.slice(0, 7),
+                        message: (c.commit?.message ?? '').split('\n')[0] ?? '',
+                        author: c.commit?.author?.name,
+                        date: c.commit?.author?.date,
+                        url: c.html_url,
+                      }))
+                      .filter((c) => c.message.length > 0);
+                  }
+                } else {
+                  this.recordApiRateLimit(cmpRes);
+                }
+              } catch {
+                // Optional enrichment
+              }
+            }
+
+            this.lastCheck = result;
+            this.emitUpdateAvailable(result);
+            return result;
+          }
+
+          // 0b. Compare remote main branch SHA against local HEAD with zero API calls
+          if (gitRemote.branchSha && gitInfo.fullCommit) {
+            if (gitRemote.branchSha === gitInfo.fullCommit || (await this.hasLocalCommit(gitRemote.branchSha))) {
+              this.lastCheck = base;
+              return base;
+            }
+
+            const fallbackSha = gitRemote.branchSha.slice(0, 7);
+            const result: UpdateCheckResult = {
+              ...base,
+              updateAvailable: true,
+              channel: 'commits',
+              latestRef: fallbackSha,
+              latestVersion: fallbackSha,
+              title: `New updates available on ${targetBranch}`,
+              releaseUrl: `https://github.com/${this.repoSlug}/commits/${targetBranch}`,
+              publishedAt: null,
+              releaseNotes: null,
+              commits: [],
+              aheadBy: 1,
+              dismissed: dismissedRef === fallbackSha,
+              error: null,
+            };
+
+            // Best-effort commit changelog enrichment (silently skipped if rate-limited)
+            if (!this.isApiRateLimited()) {
+              try {
+                const sameCommit = this.cachedCompareCommit === gitInfo.fullCommit;
+                const cmpRes = await this.fetchImpl(
+                  `https://api.github.com/repos/${this.repoSlug}/compare/${gitInfo.fullCommit}...${targetBranch}`,
+                  { headers: this.githubHeaders(currentVersion, !force && sameCommit ? this.compareEtag : null) }
+                );
+                let cmp: GitHubComparePayload | null = null;
+                if (cmpRes.status === 304 && sameCommit && this.cachedComparePayload) {
+                  cmp = this.cachedComparePayload;
+                } else if (cmpRes.ok) {
+                  cmp = (await cmpRes.json()) as GitHubComparePayload;
+                  this.cachedCompareCommit = gitInfo.fullCommit;
+                  this.cachedComparePayload = cmp;
+                  this.compareEtag = cmpRes.headers.get('etag');
+                } else {
+                  this.recordApiRateLimit(cmpRes);
+                }
+
+                if (cmp) {
+                  const aheadBy = Number(cmp.ahead_by ?? 0);
+                  if (aheadBy > 0 && Array.isArray(cmp.commits) && cmp.commits.length > 0) {
+                    const newest = cmp.commits[cmp.commits.length - 1]!;
+                    const latestSha = (newest.sha ?? '').slice(0, 7) || fallbackSha;
+                    result.latestRef = latestSha;
+                    result.latestVersion = latestSha;
+                    result.aheadBy = aheadBy;
+                    result.title = `${aheadBy} new ${aheadBy === 1 ? 'update' : 'updates'} on ${targetBranch}`;
+                    result.releaseUrl = cmp.html_url ?? result.releaseUrl;
+                    result.publishedAt = newest.commit?.author?.date ?? null;
+                    result.dismissed = dismissedRef === latestSha;
+                    result.commits = cmp.commits
+                      .slice(-25)
+                      .reverse()
+                      .map((c) => ({
+                        sha: c.sha?.slice(0, 7),
+                        message: (c.commit?.message ?? '').split('\n')[0] ?? '',
+                        author: c.commit?.author?.name,
+                        date: c.commit?.author?.date,
+                        url: c.html_url,
+                      }))
+                      .filter((c) => c.message.length > 0);
+                  }
+                }
+              } catch {
+                // Optional enrichment
+              }
+            }
+
+            this.lastCheck = result;
+            this.emitUpdateAvailable(result);
+            return result;
+          }
+
+          // Remote responded cleanly with refs and nothing is newer
+          this.lastCheck = base;
+          return base;
+        }
+      }
+
+      // 1. Check latest GitHub Release (6-hour negative-cache on 404 to preserve REST API quota)
       let releaseData: Record<string, unknown> | null = null;
-      const skipRelease404 = !force && this.release404CheckedAt > 0 && Date.now() - this.release404CheckedAt < 10 * 60_000;
-      if (!skipRelease404) {
+      let hitRateLimit = this.isApiRateLimited();
+      const skipRelease404 =
+        !force && this.release404CheckedAt > 0 && Date.now() - this.release404CheckedAt < 6 * 60 * 60_000;
+      if (!skipRelease404 && !hitRateLimit) {
         const relUrl = `https://api.github.com/repos/${this.repoSlug}/releases/latest`;
         const relRes = await this.fetchImpl(relUrl, {
           headers: this.githubHeaders(currentVersion, force ? null : this.releaseEtag),
@@ -569,14 +862,44 @@ export class UpdateService {
           this.release404CheckedAt = 0;
         } else if (relRes.status === 404) {
           this.release404CheckedAt = Date.now();
-        } else {
-          const rateLimitRem = relRes.headers.get('x-ratelimit-remaining');
-          if (relRes.status === 403 && rateLimitRem === '0') {
-            base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
-            this.lastCheck = base;
-            return base;
-          }
+        } else if (this.recordApiRateLimit(relRes)) {
+          hitRateLimit = true;
         }
+      }
+
+      // 1b. If REST API is rate-limited, fall back to token-free web redirect on `/releases/latest`
+      if (hitRateLimit && !releaseData) {
+        const webRelease = await this.checkLatestReleaseViaWebRedirect(currentVersion);
+        if (webRelease.resolved) {
+          if (webRelease.latestTag && compareSemver(webRelease.latestTag, currentVersion) > 0) {
+            const tag = webRelease.latestTag;
+            const latestVer = tag.replace(/^v/i, '');
+            const result: UpdateCheckResult = {
+              ...base,
+              updateAvailable: true,
+              channel: 'release',
+              latestRef: tag,
+              latestVersion: latestVer,
+              title: tag,
+              releaseUrl: `https://github.com/${this.repoSlug}/releases/tag/${encodeURIComponent(tag)}`,
+              aheadBy: 1,
+              dismissed: dismissedRef === tag,
+              error: null,
+            };
+            this.lastCheck = result;
+            this.emitUpdateAvailable(result);
+            return result;
+          }
+          this.lastCheck = base;
+          return base;
+        }
+        // If even the web redirect couldn't resolve, surface rate-limit only on explicit manual check
+        if (!force && this.lastCheck && !this.lastCheck.error) {
+          return this.lastCheck;
+        }
+        base.error = 'GitHub API rate limit reached. Try again shortly.';
+        this.lastCheck = base;
+        return base;
       }
 
       if (releaseData && typeof releaseData.tag_name === 'string') {
@@ -598,7 +921,7 @@ export class UpdateService {
           };
 
           // Best-effort: fetch commits between currentCommit and tag for extra context
-          if (gitInfo.fullCommit) {
+          if (gitInfo.fullCommit && !this.isApiRateLimited()) {
             try {
               const cmpRes = await this.fetchImpl(
                 `https://api.github.com/repos/${this.repoSlug}/compare/${gitInfo.fullCommit}...${encodeURIComponent(tag)}`,
@@ -629,6 +952,8 @@ export class UpdateService {
                     }))
                     .filter((c) => c.message.length > 0);
                 }
+              } else {
+                this.recordApiRateLimit(cmpRes);
               }
             } catch {
               // Supplemental commits are optional
@@ -636,23 +961,13 @@ export class UpdateService {
           }
 
           this.lastCheck = result;
-          if (!result.dismissed) {
-            this.eventBus.emit({
-              type: 'update.available',
-              ts: Date.now(),
-              latestRef: result.latestRef!,
-              latestVersion: result.latestVersion!,
-              channel: 'release',
-              aheadBy: result.aheadBy,
-            });
-          }
+          this.emitUpdateAvailable(result);
           return result;
         }
       }
 
       // 2. Fallback: compare local commit against origin main branch (with ETag 304 caching)
-      const targetBranch = 'main';
-      if (gitInfo.fullCommit) {
+      if (gitInfo.fullCommit && !this.isApiRateLimited()) {
         const sameCommit = this.cachedCompareCommit === gitInfo.fullCommit;
         const cmpRes = await this.fetchImpl(
           `https://api.github.com/repos/${this.repoSlug}/compare/${gitInfo.fullCommit}...${targetBranch}`,
@@ -667,8 +982,11 @@ export class UpdateService {
           this.cachedCompareCommit = gitInfo.fullCommit;
           this.cachedComparePayload = cmp;
           this.compareEtag = cmpRes.headers.get('etag');
-        } else if (cmpRes.status === 403 && cmpRes.headers.get('x-ratelimit-remaining') === '0') {
-          base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
+        } else if (this.recordApiRateLimit(cmpRes)) {
+          if (!force && this.lastCheck && !this.lastCheck.error) {
+            return this.lastCheck;
+          }
+          base.error = 'GitHub API rate limit reached. Try again shortly.';
         }
 
         if (cmp) {
@@ -703,16 +1021,7 @@ export class UpdateService {
               dismissed: dismissedRef === latestSha,
             };
             this.lastCheck = result;
-            if (!result.dismissed) {
-              this.eventBus.emit({
-                type: 'update.available',
-                ts: Date.now(),
-                latestRef: latestSha,
-                latestVersion: latestSha,
-                channel: 'commits',
-                aheadBy,
-              });
-            }
+            this.emitUpdateAvailable(result);
             return result;
           }
         }
