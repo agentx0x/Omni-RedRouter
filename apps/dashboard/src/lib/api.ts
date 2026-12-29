@@ -105,6 +105,8 @@ export interface OverviewData {
     isDraining: boolean;
     inferred?: boolean;
     projectedExhaustionAt?: number | null;
+    proxyMasked?: string | null;
+    proxyPoolCount?: number;
     windows: Array<{
       windowId: string;
       kind: string;

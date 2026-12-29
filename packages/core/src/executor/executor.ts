@@ -58,6 +58,7 @@ export async function* executePlan(params: {
   planner: RoutePlanner;
   eventBus?: OmniEventBus;
   fetchImpl?: typeof globalThis.fetch;
+  resolveFetch?: (candidate: RouteCandidate) => typeof globalThis.fetch;
   signal?: AbortSignal;
   onSummary?: (summary: ExecutionSummary) => void;
 }): AsyncIterable<IREvent> {
@@ -230,7 +231,7 @@ export async function* executePlan(params: {
       credential: cand.connection.credential,
       settings: cand.connection.settings,
       signal: params.signal,
-      fetch: params.fetchImpl ?? globalThis.fetch,
+      fetch: params.resolveFetch ? params.resolveFetch(cand) : (params.fetchImpl ?? globalThis.fetch),
     };
 
     const attemptStart = Date.now();

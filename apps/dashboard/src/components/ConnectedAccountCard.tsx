@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlertTriangle, CheckCircle2, Loader2, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Globe, Loader2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch, type OverviewData } from '../lib/api';
 
@@ -38,6 +38,9 @@ export function ConnectedAccountCard({
 }) {
   const [testState, setTestState] = useState<TestState>({ phase: 'idle' });
   const [lastOutcome, setLastOutcome] = useState<AdoptedHealth | null>(null);
+  const [proxyOpen, setProxyOpen] = useState(false);
+  const [proxyInput, setProxyInput] = useState('');
+  const [proxyBusy, setProxyBusy] = useState(false);
   const resetTimerRef = useRef<number | null>(null);
   const lastTriggerRef = useRef(testTrigger);
   const handleTestRef = useRef<() => Promise<void>>(async () => {});
@@ -120,6 +123,53 @@ export function ConnectedAccountCard({
     await apiFetch(`/api/admin/connections/${connection.id}`, { method: 'DELETE' });
     toast.success('Removed account');
     onRefresh();
+  };
+
+  const handleSaveProxy = async (clear = false) => {
+    setProxyBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; proxyMasked: string | null; proxyPoolCount: number }>(
+        `/api/admin/connections/${connection.id}/proxy`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ proxyUrls: clear ? [] : proxyInput }),
+        }
+      );
+      toast.success(
+        res.proxyPoolCount > 0
+          ? `Saved ${res.proxyPoolCount} encrypted proxy URL(s)`
+          : 'Cleared account proxy'
+      );
+      setProxyInput('');
+      setProxyOpen(false);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save proxy');
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleTestProxy = async () => {
+    setProxyBusy(true);
+    try {
+      const firstLine = proxyInput
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .find(Boolean);
+      const res = await apiFetch<{ ok: boolean; latencyMs: number; maskedProxy: string; error?: string }>(
+        `/api/admin/connections/${connection.id}/proxy/test`,
+        {
+          method: 'POST',
+          body: JSON.stringify(firstLine ? { proxyUrl: firstLine } : {}),
+        }
+      );
+      toast.success(`Proxy reachable (${res.maskedProxy} · ${res.latencyMs}ms)`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Proxy unreachable');
+    } finally {
+      setProxyBusy(false);
+    }
   };
 
   const adoptedHealth: AdoptedHealth = lastOutcome ?? deriveConnectionHealth(connection);
@@ -234,6 +284,17 @@ export function ConnectedAccountCard({
               }`}
             />
             <div className="truncate font-medium text-zinc-100">{connection.label}</div>
+            {connection.proxyMasked && (
+              <span
+                title={`Outbound proxy: ${connection.proxyMasked}${connection.proxyPoolCount && connection.proxyPoolCount > 1 ? ` (+${connection.proxyPoolCount - 1} in pool)` : ''}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300"
+              >
+                <Globe className="h-2.5 w-2.5" />
+                {connection.proxyPoolCount && connection.proxyPoolCount > 1
+                  ? `Proxy ×${connection.proxyPoolCount}`
+                  : 'Proxy'}
+              </span>
+            )}
           </div>
 
           <div className="mt-0.5 min-h-[16px]">
@@ -309,6 +370,19 @@ export function ConnectedAccountCard({
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
+            onClick={() => setProxyOpen((v) => !v)}
+            title={connection.proxyMasked ? `Proxy: ${connection.proxyMasked}` : 'Configure outbound proxy (HTTP/HTTPS/SOCKS5)'}
+            aria-label="Configure outbound proxy"
+            className={`rounded p-1 transition-colors ${
+              connection.proxyMasked || proxyOpen
+                ? 'text-sky-300 hover:text-sky-200'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
             disabled={testState.phase === 'testing'}
             onClick={handleTest}
             className={`omni-press inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] transition-colors duration-200 disabled:cursor-wait disabled:opacity-75 ${
@@ -338,6 +412,63 @@ export function ConnectedAccountCard({
           </button>
         </div>
       </div>
+
+      {proxyOpen && (
+        <div className="relative z-10 mt-2.5 space-y-2 border-t border-zinc-800/80 pt-2.5">
+          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+            <span>Outbound proxy pool (AES-256-GCM encrypted)</span>
+            {connection.proxyMasked && (
+              <span className="truncate font-mono text-[10.5px] text-sky-300">{connection.proxyMasked}</span>
+            )}
+          </div>
+          <textarea
+            rows={2}
+            value={proxyInput}
+            onChange={(e) => setProxyInput(e.target.value)}
+            placeholder="socks5://user:pass@proxy.example.com:1080 (one per line for round-robin pool)"
+            className="w-full rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-sky-500/60"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={proxyBusy || (!proxyInput.trim() && !connection.proxyMasked)}
+                onClick={() => void handleTestProxy()}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-45"
+              >
+                Test Proxy
+              </button>
+              {connection.proxyMasked && (
+                <button
+                  type="button"
+                  disabled={proxyBusy}
+                  onClick={() => void handleSaveProxy(true)}
+                  className="rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:text-red-300 disabled:opacity-45"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setProxyOpen(false)}
+                className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={proxyBusy || !proxyInput.trim()}
+                onClick={() => void handleSaveProxy(false)}
+                className="rounded bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-45"
+              >
+                Save Proxy
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

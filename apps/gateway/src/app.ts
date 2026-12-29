@@ -9,7 +9,11 @@ import {
   compileYamlProvider,
   estimateInputTokens,
   executePlan,
+  extractProxyListFromCredential,
+  maskProxyUrl,
+  parseProxyUrl,
   ResponseCache,
+  testProxyConnectivity,
   type ExecutionSummary,
   type IREvent,
   type WindowStatus,
@@ -915,6 +919,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
+      resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
       onSummary,
     });
 
@@ -1073,6 +1078,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
+      resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
       onSummary,
     });
 
@@ -1205,6 +1211,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
+      resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
     });
     if (!mw.request.stream) {
       const res = await collectResponsesJsonResponse(events, mw.request.model);
@@ -1344,7 +1351,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         providerId: cand.providerId,
         credential: cand.connection.credential,
         settings: cand.connection.settings,
-        fetch: runtime.fetchImpl,
+        fetch: runtime.getFetchForConnection(cand.connection),
       };
       const result =
         kind === 'embeddings'
@@ -1568,7 +1575,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
           providerId: cand.providerId,
           credential: cand.connection.credential,
           settings: cand.connection.settings,
-          fetch: runtime.fetchImpl,
+          fetch: runtime.getFetchForConnection(cand.connection),
         }
       );
       const durationMs = Date.now() - t0;
@@ -1736,7 +1743,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
           providerId: cand.providerId,
           credential: cand.connection.credential,
           settings: cand.connection.settings,
-          fetch: runtime.fetchImpl,
+          fetch: runtime.getFetchForConnection(cand.connection),
         }
       );
       const durationMs = Date.now() - t0;
@@ -1855,6 +1862,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
+      resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
     });
     if (!isStream) {
       const res = await collectGeminiJsonResponse(events);
@@ -2694,6 +2702,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
           .map((w) => w.projectedExhaustionAt)
           .filter((p): p is number => typeof p === 'number' && p > now)
           .sort((a, z) => a - z)[0] ?? null;
+      const proxies = extractProxyListFromCredential(conn.credential);
       return {
         id: conn.id,
         providerId: conn.providerId,
@@ -2706,6 +2715,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         isDraining: windows.some((w) => w.isDraining),
         inferred: windows.some((w) => w.inferred === true),
         projectedExhaustionAt,
+        proxyMasked: proxies.length > 0 ? maskProxyUrl(proxies[0]!) : null,
+        proxyPoolCount: proxies.length,
         windows,
         snapshots,
       };
@@ -2816,19 +2827,26 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
 
   // --- Connections / Multi-Account ---
   app.get('/api/admin/connections', (c) => {
-    const list = runtime.repos.listConnections().map((conn) => ({
-      ...conn,
-      credential: Object.fromEntries(
-        Object.entries(conn.credential).map(([k, v]) => [
-          k,
-          k.toLowerCase().includes('key') || k.toLowerCase().includes('token')
-            ? typeof v === 'string' && v.length > 8
-              ? `${v.slice(0, 4)}••••${v.slice(-4)}`
-              : '••••'
-            : v,
-        ])
-      ),
-    }));
+    const list = runtime.repos.listConnections().map((conn) => {
+      const proxies = extractProxyListFromCredential(conn.credential);
+      return {
+        ...conn,
+        proxyMasked: proxies.length > 0 ? maskProxyUrl(proxies[0]!) : null,
+        proxyPoolCount: proxies.length,
+        credential: Object.fromEntries(
+          Object.entries(conn.credential).map(([k, v]) => {
+            if (k === 'proxyUrl' && typeof v === 'string') return [k, maskProxyUrl(v)];
+            if (k === 'proxyPool' && Array.isArray(v)) {
+              return [k, v.map((item) => (typeof item === 'string' ? maskProxyUrl(item) : '••••'))];
+            }
+            if (k.toLowerCase().includes('key') || k.toLowerCase().includes('token') || k.toLowerCase().includes('pass')) {
+              return [k, typeof v === 'string' && v.length > 8 ? `${v.slice(0, 4)}••••${v.slice(-4)}` : '••••'];
+            }
+            return [k, v];
+          })
+        ),
+      };
+    });
     return c.json({ connections: list });
   });
 
@@ -2884,13 +2902,70 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       providerId: conn.providerId,
       credential: conn.credential,
       settings: conn.settings,
-      fetch: runtime.fetchImpl,
+      fetch: runtime.getFetchForConnection(conn),
     });
     runtime.repos.updateConnection(conn.id, {
       status: res.ok ? 'healthy' : 'degraded',
       lastError: res.ok ? null : res.message ?? 'Health check failed',
     });
     return c.json(res);
+  });
+
+  app.patch('/api/admin/connections/:id/proxy', async (c) => {
+    const conn = runtime.repos.getConnection(c.req.param('id'));
+    if (!conn) return c.json({ error: 'Connection not found' }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { proxyUrls?: string[] | string | null };
+    let urls: string[] = [];
+    if (typeof body.proxyUrls === 'string') {
+      urls = body.proxyUrls
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (Array.isArray(body.proxyUrls)) {
+      urls = body.proxyUrls.map((s) => String(s).trim()).filter(Boolean);
+    }
+    for (const u of urls) {
+      try {
+        parseProxyUrl(u);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : 'Invalid proxy URL' }, 400);
+      }
+    }
+    const nextCred: Record<string, unknown> = { ...conn.credential };
+    delete nextCred.proxyUrl;
+    if (urls.length > 0) {
+      nextCred.proxyPool = urls;
+    } else {
+      delete nextCred.proxyPool;
+    }
+    runtime.repos.updateConnection(conn.id, { credential: nextCred });
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'connection.proxy.update',
+      target: conn.label,
+      ip: c.get('clientIp'),
+      detail: { count: urls.length, primary: urls[0] ? maskProxyUrl(urls[0]) : null },
+    });
+    return c.json({
+      ok: true,
+      proxyMasked: urls[0] ? maskProxyUrl(urls[0]) : null,
+      proxyPoolCount: urls.length,
+    });
+  });
+
+  app.post('/api/admin/connections/:id/proxy/test', async (c) => {
+    const conn = runtime.repos.getConnection(c.req.param('id'));
+    if (!conn) return c.json({ error: 'Connection not found' }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { proxyUrl?: string };
+    const candidate = body.proxyUrl?.trim() || extractProxyListFromCredential(conn.credential)[0];
+    if (!candidate) {
+      return c.json({ ok: false, error: 'No proxy URL configured on this account' }, 400);
+    }
+    const result = await testProxyConnectivity(candidate);
+    return c.json(result, result.ok ? 200 : 502);
   });
 
   app.post('/api/admin/connections/:id/sync-quota', async (c) => {
@@ -2903,7 +2978,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       providerId: conn.providerId,
       credential: conn.credential,
       settings: conn.settings,
-      fetch: runtime.fetchImpl,
+      fetch: runtime.getFetchForConnection(conn),
     });
     const now = Date.now();
     for (const s of snaps) {

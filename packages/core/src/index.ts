@@ -12,3 +12,4 @@ export * from './router/auto-router.ts';
 export * from './cache/response-cache.ts';
 export * from './executor/tool-buffer.ts';
 export * from './executor/executor.ts';
+export * from './net/proxy-fetch.ts';

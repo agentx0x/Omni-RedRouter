@@ -5,9 +5,11 @@ import {
   BudgetEngine,
   CircuitBreakerMap,
   OmniEventBus,
+  OutboundProxyPool,
   PluginRegistry,
   ResponseCache,
   RoutePlanner,
+  extractProxyListFromCredential,
   type BudgetPolicy,
   type NotifierChannel,
 } from '@omni/core';
@@ -61,6 +63,7 @@ export class OmniRuntime {
   public readonly planner: RoutePlanner;
   public readonly notifier: AlertNotifier;
   public readonly cache: ResponseCache;
+  public readonly proxyPool: OutboundProxyPool;
   public readonly sessionSecret: Buffer;
   public readonly bruteForce: BruteForceGuard;
   public readonly tunnel: TunnelService;
@@ -100,6 +103,7 @@ export class OmniRuntime {
     this.planner = new RoutePlanner();
     this.notifier = new AlertNotifier({ fetchImpl: opts.fetchImpl });
     this.cache = new ResponseCache();
+    this.proxyPool = new OutboundProxyPool();
     this.bruteForce = new BruteForceGuard();
     this.pluginsDir = opts.pluginsDir ?? process.env.PLUGINS_DIR ?? path.resolve(process.cwd(), 'plugins');
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
@@ -292,6 +296,15 @@ export class OmniRuntime {
     if (Array.isArray(saved)) {
       this.notifier.setChannels(saved);
     }
+  }
+
+  getFetchForConnection(conn: { id: string; credential: Record<string, unknown> }): typeof globalThis.fetch {
+    const proxies = extractProxyListFromCredential(conn.credential);
+    if (proxies.length > 0) {
+      const proxied = this.proxyPool.getFetch(conn.id, proxies);
+      if (proxied) return proxied;
+    }
+    return this.fetchImpl;
   }
 
   close(): void {
