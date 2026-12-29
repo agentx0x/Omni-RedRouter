@@ -348,6 +348,71 @@ html[data-theme="light"] .provider-card-testing {
   animation: emblem-glitch-jitter 4.2s steps(1, end) infinite;
 }
 
+@property --omni-beam-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes omni-conic-spin {
+  to {
+    --omni-beam-angle: 360deg;
+  }
+}
+
+@keyframes omni-svg-flow {
+  from {
+    stroke-dashoffset: 64;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.omni-core-ring {
+  position: relative;
+  isolation: isolate;
+}
+
+.omni-core-ring::before {
+  content: "";
+  position: absolute;
+  inset: -1.5px;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--omni-beam-angle),
+    rgba(239, 68, 68, 0.12) 0deg,
+    rgba(239, 68, 68, 0.16) 225deg,
+    #ef4444 318deg,
+    #ffffff 348deg,
+    rgba(239, 68, 68, 0.12) 360deg
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: omni-conic-spin 4s linear infinite;
+  pointer-events: none;
+}
+
+.omni-core-ring-paused::before {
+  animation-play-state: paused;
+}
+
+.omni-flow-dash {
+  stroke-dasharray: 10 22;
+  animation: omni-svg-flow 1.45s linear infinite;
+}
+
+.omni-flow-dash-fast {
+  stroke-dasharray: 14 16;
+  animation: omni-svg-flow 0.72s linear infinite;
+}
+
+.omni-flow-paused {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
