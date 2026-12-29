@@ -379,4 +379,83 @@ describe('@omni/gateway E2E', () => {
 
     runtime.close();
   });
+
+  it('routes /v1/audio/speech (TTS) and /v1/audio/transcriptions (STT) with failover and auth', async () => {
+    const fakeMp3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00]);
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      if (url.endsWith('/audio/speech')) {
+        if (auth.includes('audio_primary')) {
+          return new Response(JSON.stringify({ error: { message: 'rate limited' } }), { status: 429 });
+        }
+        return new Response(fakeMp3, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+      }
+      if (url.endsWith('/audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: 'Hello from Omni Whisper gateway' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const runtime = new OmniRuntime({ dataDir: ':memory:', watchPlugins: false, fetchImpl: mockFetch });
+    const app = createGatewayApp(runtime, { requireApiKey: true });
+    const cookie = await authCookie(app);
+
+    await app.request('/api/admin/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'openai', label: 'Audio #1', priority: 1, credential: { apiKey: 'audio_primary' } }),
+    });
+    await app.request('/api/admin/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'openai', label: 'Audio #2', priority: 2, credential: { apiKey: 'audio_backup' } }),
+    });
+    const keyRes = await app.request('/api/admin/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ label: 'Voice App' }),
+    });
+    const { rawKey } = (await keyRes.json()) as { rawKey: string };
+
+    // Unauthenticated TTS blocked
+    expect(
+      (
+        await app.request('/v1/audio/speech', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'openai/tts-1', voice: 'alloy', input: 'Hi' }),
+        })
+      ).status
+    ).toBe(401);
+
+    // TTS fails over from primary 429 to backup and returns MP3 bytes
+    const ttsRes = await app.request('/v1/audio/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${rawKey}` },
+      body: JSON.stringify({ model: 'openai/tts-1', voice: 'alloy', input: 'Hello Omni' }),
+    });
+    expect(ttsRes.status).toBe(200);
+    expect(ttsRes.headers.get('content-type')).toContain('audio/mpeg');
+    const outBytes = new Uint8Array(await ttsRes.arrayBuffer());
+    expect(Array.from(outBytes)).toEqual(Array.from(fakeMp3));
+
+    // STT multipart/form-data upload returns transcript JSON
+    const form = new FormData();
+    form.append('model', 'openai/whisper-1');
+    form.append('file', new Blob([fakeMp3], { type: 'audio/mpeg' }), 'sample.mp3');
+    const sttRes = await app.request('/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rawKey}` },
+      body: form,
+    });
+    expect(sttRes.status).toBe(200);
+    const sttJson = (await sttRes.json()) as { text: string };
+    expect(sttJson.text).toBe('Hello from Omni Whisper gateway');
+
+    runtime.close();
+  });
 });

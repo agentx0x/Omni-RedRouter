@@ -294,9 +294,11 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       const reqPath = c.req.path;
       const limitBytes = reqPath.startsWith('/api/admin/backup')
         ? 10 * 1024 * 1024
-        : reqPath.startsWith('/v1') || reqPath.startsWith('/e/') || reqPath.startsWith('/v1beta')
-          ? 16 * 1024 * 1024
-          : 2 * 1024 * 1024;
+        : reqPath.includes('/audio/transcriptions')
+          ? 25 * 1024 * 1024
+          : reqPath.startsWith('/v1') || reqPath.startsWith('/e/') || reqPath.startsWith('/v1beta')
+            ? 16 * 1024 * 1024
+            : 2 * 1024 * 1024;
       if (Number.isFinite(len) && len > limitBytes) {
         return c.json({ error: 'Request payload exceeds size limit', code: 'PAYLOAD_TOO_LARGE' }, 413);
       }
@@ -1465,6 +1467,342 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
   app.post('/v1/images/generations', (c) => handleMediaRequest(c, 'default', 'images'));
   app.post('/e/:slug/v1/images/generations', (c) => handleMediaRequest(c, c.req.param('slug'), 'images'));
 
+  // --- Audio Surfaces: TTS (/v1/audio/speech) & STT (/v1/audio/transcriptions) ---
+  const handleAudioSpeech = async (c: import('hono').Context, slug: string) => {
+    if (runtime.isGlobalFrozen()) {
+      return c.json(
+        { error: { message: 'Traffic is paused by Global Emergency Freeze in Token Limits.', type: 'gateway_frozen' } },
+        503
+      );
+    }
+    const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: { message: auth.error, type: 'auth_error' } }, auth.status);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const reqModel = String(body.model || ep.defaultModel || '');
+    const input = String(body.input ?? '');
+    const voice = String(body.voice || 'alloy');
+    if (!reqModel || !input) {
+      return c.json({ error: { message: 'model and input are required', type: 'invalid_request_error' } }, 400);
+    }
+    const epCheck = checkEndpointAccess(ep, reqModel);
+    if (!epCheck.ok) return c.json({ error: { message: epCheck.error, type: epCheck.type } }, 403);
+
+    const plan = runtime.planner.buildPlan({
+      requestedModel: reqModel,
+      connections: runtime.repos.listConnections(),
+      combos: runtime.repos.listCombos(),
+      aliases: ep.aliases,
+      registry: runtime.registry,
+      budget: runtime.budget,
+      breakers: runtime.breakers,
+      apiKeyId: auth.apiKeyId,
+      endpointId: ep.id,
+    });
+    if (plan.candidates.length === 0) {
+      return c.json({ error: { message: `No eligible provider accounts for speech model "${reqModel}".`, type: 'no_route' } }, 503);
+    }
+
+    const requestId = `req_${crypto.randomBytes(6).toString('hex')}`;
+    const startTs = Date.now();
+    const attempts: Array<{
+      ord: number;
+      connectionId: string;
+      providerId: string;
+      model: string;
+      status: 'ok' | 'error';
+      errorClass?: string;
+      errorMessage?: string;
+      durationMs: number;
+    }> = [];
+    let lastStatus = 502;
+    let lastErrorClass = 'unknown';
+    let lastErrorMsg = `No provider supports audio speech for "${reqModel}"`;
+
+    for (const cand of plan.candidates) {
+      const mod = runtime.registry.get(cand.providerId);
+      if (!mod?.speech) continue;
+      const scopeKeys = [
+        `account:${cand.connection.id}`,
+        `account_model:${cand.connection.id}::${cand.model}`,
+        `provider:${cand.providerId}`,
+        `model:${cand.providerId}/${cand.model}`,
+        `endpoint:${ep.id}`,
+        'global:*',
+      ];
+      if (auth.apiKeyId) scopeKeys.push(`apikey:${auth.apiKeyId}`);
+
+      const reservation = runtime.budget.reserve({
+        scopeKeys,
+        estInputTokens: Math.max(1, Math.ceil(input.length / 4)),
+        requestedMaxOutputTokens: 0,
+      });
+      if (!reservation.granted) {
+        lastStatus = 429;
+        lastErrorClass = 'quota_exhausted';
+        lastErrorMsg = reservation.blockedBy?.reason ?? 'Hard limit reached';
+        continue;
+      }
+
+      const t0 = Date.now();
+      const result = await mod.speech(
+        {
+          model: cand.model,
+          input,
+          voice,
+          response_format: (typeof body.response_format === 'string' ? body.response_format : undefined) as
+            | 'mp3'
+            | 'opus'
+            | 'aac'
+            | 'flac'
+            | 'wav'
+            | 'pcm'
+            | undefined,
+          speed: typeof body.speed === 'number' ? body.speed : undefined,
+        },
+        {
+          connectionId: cand.connection.id,
+          providerId: cand.providerId,
+          credential: cand.connection.credential,
+          settings: cand.connection.settings,
+          fetch: runtime.fetchImpl,
+        }
+      );
+      const durationMs = Date.now() - t0;
+      if (result.ok) {
+        runtime.budget.commit(reservation.reservationId!, { inputTokens: result.usageTokens, outputTokens: 0 });
+        runtime.breakers.recordSuccess(cand.connection.id, cand.model);
+        attempts.push({ ord: attempts.length + 1, connectionId: cand.connection.id, providerId: cand.providerId, model: cand.model, status: 'ok', durationMs });
+        runtime.repos.recordRequest({
+          id: requestId,
+          ts: Date.now(),
+          endpointId: ep.id,
+          apiKeyId: auth.apiKeyId ?? null,
+          requestedModel: reqModel,
+          servedProvider: cand.providerId,
+          servedConnectionId: cand.connection.id,
+          servedModel: cand.model,
+          inputTokens: result.usageTokens,
+          outputTokens: 0,
+          savedTokens: 0,
+          costUsd: 0,
+          estimatedListUsd: 0,
+          ttftMs: durationMs,
+          totalMs: Date.now() - startTs,
+          status: attempts.length > 1 ? 'failover_ok' : 'ok',
+          errorClass: null,
+          attempts,
+          metadata: { mediaKind: 'audio.speech', voice },
+        });
+        return new Response(Buffer.from(result.data.bytes), {
+          status: 200,
+          headers: { 'Content-Type': result.data.contentType, 'Cache-Control': 'no-store' },
+        });
+      }
+
+      runtime.budget.release(reservation.reservationId!);
+      runtime.breakers.recordFailure(cand.connection.id, cand.model, result.errorClass, result.message, result.retryAfterMs);
+      if (result.errorClass === 'rate_limit' || result.errorClass === 'quota_exhausted') {
+        runtime.budget.recordInferredExhaustion(`account:${cand.connection.id}`);
+      }
+      attempts.push({
+        ord: attempts.length + 1,
+        connectionId: cand.connection.id,
+        providerId: cand.providerId,
+        model: cand.model,
+        status: 'error',
+        errorClass: result.errorClass,
+        errorMessage: result.message,
+        durationMs,
+      });
+      lastStatus = result.status;
+      lastErrorClass = result.errorClass;
+      lastErrorMsg = result.message;
+      if (!result.retryable) break;
+    }
+
+    return c.json({ error: { message: lastErrorMsg, type: lastErrorClass } }, lastStatus as 502);
+  };
+
+  const handleAudioTranscriptions = async (c: import('hono').Context, slug: string) => {
+    if (runtime.isGlobalFrozen()) {
+      return c.json(
+        { error: { message: 'Traffic is paused by Global Emergency Freeze in Token Limits.', type: 'gateway_frozen' } },
+        503
+      );
+    }
+    const ep = runtime.repos.getEndpointBySlug(slug) ?? runtime.repos.getEndpointBySlug('default')!;
+    const auth = authenticateProxy(c, ep.id, 'chat');
+    if (!auth.ok) {
+      if (auth.retryAfterSec) c.header('Retry-After', String(auth.retryAfterSec));
+      return c.json({ error: { message: auth.error, type: 'auth_error' } }, auth.status);
+    }
+
+    const form = await c.req.formData().catch(() => null);
+    if (!form) {
+      return c.json({ error: { message: 'multipart/form-data body with "file" and "model" is required', type: 'invalid_request_error' } }, 400);
+    }
+    const fileField = form.get('file');
+    if (!fileField || typeof fileField === 'string') {
+      return c.json({ error: { message: 'Audio "file" upload is required', type: 'invalid_request_error' } }, 400);
+    }
+    const reqModel = String(form.get('model') || ep.defaultModel || '');
+    if (!reqModel) {
+      return c.json({ error: { message: 'model is required', type: 'invalid_request_error' } }, 400);
+    }
+    const epCheck = checkEndpointAccess(ep, reqModel);
+    if (!epCheck.ok) return c.json({ error: { message: epCheck.error, type: epCheck.type } }, 403);
+
+    const fileName = 'name' in fileField && typeof fileField.name === 'string' && fileField.name ? fileField.name : 'audio.wav';
+    const language = form.get('language');
+    const prompt = form.get('prompt');
+    const responseFormat = form.get('response_format');
+    const tempRaw = form.get('temperature');
+
+    const plan = runtime.planner.buildPlan({
+      requestedModel: reqModel,
+      connections: runtime.repos.listConnections(),
+      combos: runtime.repos.listCombos(),
+      aliases: ep.aliases,
+      registry: runtime.registry,
+      budget: runtime.budget,
+      breakers: runtime.breakers,
+      apiKeyId: auth.apiKeyId,
+      endpointId: ep.id,
+    });
+    if (plan.candidates.length === 0) {
+      return c.json({ error: { message: `No eligible provider accounts for transcription model "${reqModel}".`, type: 'no_route' } }, 503);
+    }
+
+    const requestId = `req_${crypto.randomBytes(6).toString('hex')}`;
+    const startTs = Date.now();
+    const attempts: Array<{
+      ord: number;
+      connectionId: string;
+      providerId: string;
+      model: string;
+      status: 'ok' | 'error';
+      errorClass?: string;
+      errorMessage?: string;
+      durationMs: number;
+    }> = [];
+    let lastStatus = 502;
+    let lastErrorClass = 'unknown';
+    let lastErrorMsg = `No provider supports audio transcriptions for "${reqModel}"`;
+
+    for (const cand of plan.candidates) {
+      const mod = runtime.registry.get(cand.providerId);
+      if (!mod?.transcriptions) continue;
+      const scopeKeys = [
+        `account:${cand.connection.id}`,
+        `account_model:${cand.connection.id}::${cand.model}`,
+        `provider:${cand.providerId}`,
+        `model:${cand.providerId}/${cand.model}`,
+        `endpoint:${ep.id}`,
+        'global:*',
+      ];
+      if (auth.apiKeyId) scopeKeys.push(`apikey:${auth.apiKeyId}`);
+
+      const reservation = runtime.budget.reserve({ scopeKeys, estInputTokens: 64, requestedMaxOutputTokens: 0 });
+      if (!reservation.granted) {
+        lastStatus = 429;
+        lastErrorClass = 'quota_exhausted';
+        lastErrorMsg = reservation.blockedBy?.reason ?? 'Hard limit reached';
+        continue;
+      }
+
+      const t0 = Date.now();
+      const result = await mod.transcriptions(
+        {
+          model: cand.model,
+          file: fileField,
+          fileName,
+          language: typeof language === 'string' && language.trim() ? language.trim() : undefined,
+          prompt: typeof prompt === 'string' && prompt.trim() ? prompt.trim() : undefined,
+          response_format: (typeof responseFormat === 'string' ? responseFormat : undefined) as
+            | 'json'
+            | 'text'
+            | 'srt'
+            | 'verbose_json'
+            | 'vtt'
+            | undefined,
+          temperature: typeof tempRaw === 'string' && tempRaw.trim() ? Number(tempRaw) : undefined,
+        },
+        {
+          connectionId: cand.connection.id,
+          providerId: cand.providerId,
+          credential: cand.connection.credential,
+          settings: cand.connection.settings,
+          fetch: runtime.fetchImpl,
+        }
+      );
+      const durationMs = Date.now() - t0;
+      if (result.ok) {
+        runtime.budget.commit(reservation.reservationId!, { inputTokens: 0, outputTokens: result.usageTokens });
+        runtime.breakers.recordSuccess(cand.connection.id, cand.model);
+        attempts.push({ ord: attempts.length + 1, connectionId: cand.connection.id, providerId: cand.providerId, model: cand.model, status: 'ok', durationMs });
+        runtime.repos.recordRequest({
+          id: requestId,
+          ts: Date.now(),
+          endpointId: ep.id,
+          apiKeyId: auth.apiKeyId ?? null,
+          requestedModel: reqModel,
+          servedProvider: cand.providerId,
+          servedConnectionId: cand.connection.id,
+          servedModel: cand.model,
+          inputTokens: 0,
+          outputTokens: result.usageTokens,
+          savedTokens: 0,
+          costUsd: 0,
+          estimatedListUsd: 0,
+          ttftMs: durationMs,
+          totalMs: Date.now() - startTs,
+          status: attempts.length > 1 ? 'failover_ok' : 'ok',
+          errorClass: null,
+          attempts,
+          metadata: { mediaKind: 'audio.transcriptions', fileName },
+        });
+        if (result.data.raw !== undefined) {
+          return c.json(result.data.raw, 200);
+        }
+        return new Response(result.data.text, {
+          status: 200,
+          headers: { 'Content-Type': result.data.contentType },
+        });
+      }
+
+      runtime.budget.release(reservation.reservationId!);
+      runtime.breakers.recordFailure(cand.connection.id, cand.model, result.errorClass, result.message, result.retryAfterMs);
+      if (result.errorClass === 'rate_limit' || result.errorClass === 'quota_exhausted') {
+        runtime.budget.recordInferredExhaustion(`account:${cand.connection.id}`);
+      }
+      attempts.push({
+        ord: attempts.length + 1,
+        connectionId: cand.connection.id,
+        providerId: cand.providerId,
+        model: cand.model,
+        status: 'error',
+        errorClass: result.errorClass,
+        errorMessage: result.message,
+        durationMs,
+      });
+      lastStatus = result.status;
+      lastErrorClass = result.errorClass;
+      lastErrorMsg = result.message;
+      if (!result.retryable) break;
+    }
+
+    return c.json({ error: { message: lastErrorMsg, type: lastErrorClass } }, lastStatus as 502);
+  };
+
+  app.post('/v1/audio/speech', (c) => handleAudioSpeech(c, 'default'));
+  app.post('/e/:slug/v1/audio/speech', (c) => handleAudioSpeech(c, c.req.param('slug')));
+  app.post('/v1/audio/transcriptions', (c) => handleAudioTranscriptions(c, 'default'));
+  app.post('/e/:slug/v1/audio/transcriptions', (c) => handleAudioTranscriptions(c, c.req.param('slug')));
+
   // --- Google Gemini v1beta Surface (/v1beta/models/:modelAction & /e/:slug/v1beta/models/:modelAction) ---
   const handleGemini = async (c: import('hono').Context, slug: string) => {
     if (runtime.isGlobalFrozen()) {
@@ -2217,6 +2555,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
 
   // --- Self-Update Notifier & 1-Click Safe Updater ---
   app.get('/api/admin/update/status', (c) => {
+    runtime.updater.triggerBackgroundRefreshIfStale();
     return c.json(runtime.updater.getStatus());
   });
 
@@ -2384,6 +2723,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       openBreakers: runtime.breakers.listOpen(now),
       recentLogs,
       system: {
+        version: runtime.version,
         uptimeSec: Math.floor((now - runtime.startedAt) / 1000),
         memoryRssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
         providersCount: runtime.registry.list().length,

@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Copy,
+  Image as ImageIcon,
   Layers,
   Play,
   RotateCcw,
@@ -13,20 +14,31 @@ import {
   Square,
   Trash2,
   User,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch, formatCompact, type OverviewData, type ProviderItem } from '../lib/api';
+import { MultimodalStudioPanel } from './MultimodalStudioPanel';
 import { ProviderEmblem } from './ProviderEmblem';
 import type { EndpointItem } from './EndpointsView';
 import type { PlaygroundHandoff, TranslatorHandoff, WireFormat } from './TranslatorWorkbench';
 
 type TargetMode = 'combos' | 'providers' | 'auto' | 'custom';
-type ConsoleTab = 'chat' | 'raw' | 'curl';
+type ConsoleTab = 'chat' | 'images' | 'embeddings' | 'audio' | 'raw' | 'curl';
+
+interface VisionImageAttachment {
+  id: string;
+  name: string;
+  mediaType: string;
+  base64: string;
+  dataUrl: string;
+}
 
 interface ChatTurn {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  images?: VisionImageAttachment[];
   error?: string;
   statusCode?: number;
   model?: string;
@@ -81,7 +93,7 @@ function buildSurfaceRequest(opts: {
   endpointSlug: string;
   model: string;
   system: string;
-  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  history: Array<{ role: 'user' | 'assistant'; content: string; images?: VisionImageAttachment[] }>;
   stream: boolean;
   temperature: number;
   maxTokens: number;
@@ -96,7 +108,20 @@ function buildSurfaceRequest(opts: {
       body: {
         model,
         ...(sysTrim ? { system: sysTrim } : {}),
-        messages: history.map((m) => ({ role: m.role, content: m.content })),
+        messages: history.map((m) =>
+          m.role === 'user' && m.images && m.images.length > 0
+            ? {
+                role: m.role,
+                content: [
+                  ...m.images.map((img) => ({
+                    type: 'image',
+                    source: { type: 'base64', media_type: img.mediaType, data: img.base64 },
+                  })),
+                  { type: 'text', text: m.content },
+                ],
+              }
+            : { role: m.role, content: m.content }
+        ),
         max_tokens: maxTokens,
         temperature,
         stream,
@@ -110,7 +135,17 @@ function buildSurfaceRequest(opts: {
       body: {
         model,
         ...(sysTrim ? { instructions: sysTrim } : {}),
-        input: history.map((m) => ({ role: m.role, content: m.content })),
+        input: history.map((m) =>
+          m.role === 'user' && m.images && m.images.length > 0
+            ? {
+                role: m.role,
+                content: [
+                  { type: 'input_text', text: m.content },
+                  ...m.images.map((img) => ({ type: 'input_image', image_url: img.dataUrl })),
+                ],
+              }
+            : { role: m.role, content: m.content }
+        ),
         max_output_tokens: maxTokens,
         temperature,
         stream,
@@ -121,12 +156,17 @@ function buildSurfaceRequest(opts: {
   if (surface === 'gemini') {
     const action = stream ? 'streamGenerateContent' : 'generateContent';
     return {
-      url: `/v1beta/models/${encodeURIComponent(model)}:${action}`,
+      url: `${epPrefix}/v1beta/models/${encodeURIComponent(model)}:${action}`,
       body: {
         ...(sysTrim ? { systemInstruction: { parts: [{ text: sysTrim }] } } : {}),
         contents: history.map((m) => ({
           role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }],
+          parts: [
+            ...(m.role === 'user' && m.images
+              ? m.images.map((img) => ({ inlineData: { mimeType: img.mediaType, data: img.base64 } }))
+              : []),
+            { text: m.content },
+          ],
         })),
         generationConfig: {
           maxOutputTokens: maxTokens,
@@ -136,9 +176,21 @@ function buildSurfaceRequest(opts: {
     };
   }
 
-  const messages: Array<{ role: string; content: string }> = [];
+  const messages: Array<{ role: string; content: unknown }> = [];
   if (sysTrim) messages.push({ role: 'system', content: sysTrim });
-  for (const m of history) messages.push({ role: m.role, content: m.content });
+  for (const m of history) {
+    if (m.role === 'user' && m.images && m.images.length > 0) {
+      messages.push({
+        role: m.role,
+        content: [
+          { type: 'text', text: m.content },
+          ...m.images.map((img) => ({ type: 'image_url', image_url: { url: img.dataUrl } })),
+        ],
+      });
+    } else {
+      messages.push({ role: m.role, content: m.content });
+    }
+  }
   return {
     url: `${epPrefix}/v1/chat/completions`,
     body: {
@@ -284,6 +336,7 @@ export function PlaygroundView({
 
   const [systemPrompt, setSystemPrompt] = useState<string>('');
   const [prompt, setPrompt] = useState<string>('');
+  const [attachedImages, setAttachedImages] = useState<VisionImageAttachment[]>([]);
   const [stream, setStream] = useState<boolean>(true);
   const [temperature, setTemperature] = useState<number>(0.4);
   const [maxTokens, setMaxTokens] = useState<number>(1024);
@@ -422,12 +475,50 @@ export function PlaygroundView({
     toast.info('Stream stopped');
   };
 
+  const handleAttachImages = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const next: VisionImageAttachment[] = [];
+    for (const file of Array.from(files).slice(0, 4)) {
+      if (!file.type.startsWith('image/')) continue;
+      if (file.size > 8 * 1024 * 1024) {
+        toast.error(`${file.name} exceeds 8 MB limit`);
+        continue;
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Failed to read image'));
+        reader.readAsDataURL(file);
+      });
+      const comma = dataUrl.indexOf(',');
+      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+      if (base64) {
+        next.push({
+          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name,
+          mediaType: file.type,
+          base64,
+          dataUrl,
+        });
+      }
+    }
+    if (next.length > 0) {
+      setAttachedImages((prev) => [...prev, ...next].slice(0, 4));
+    }
+  };
+
   const handleSend = async (overridePrompt?: string) => {
     const userText = (overridePrompt ?? prompt).trim();
-    if (!userText || loading) return;
+    if ((!userText && attachedImages.length === 0) || loading) return;
 
     const targetModel = model.trim() || 'auto';
-    const userTurn: ChatTurn = { id: `u_${Date.now()}`, role: 'user', content: userText };
+    const currentImages = overridePrompt ? [] : [...attachedImages];
+    const userTurn: ChatTurn = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      content: userText || '(image attached)',
+      images: currentImages.length > 0 ? currentImages : undefined,
+    };
     const assistantId = `a_${Date.now() + 1}`;
     const assistantTurn: ChatTurn = {
       id: assistantId,
@@ -441,12 +532,15 @@ export function PlaygroundView({
     const history = [
       ...turns
         .filter((t) => !t.error && t.content.trim().length > 0)
-        .map((t) => ({ role: t.role, content: t.content })),
-      { role: 'user' as const, content: userText },
+        .map((t) => ({ role: t.role, content: t.content, images: t.images })),
+      { role: 'user' as const, content: userText || 'Describe this image.', images: currentImages },
     ];
 
     setTurns((prev) => [...prev, userTurn, assistantTurn]);
-    if (!overridePrompt) setPrompt('');
+    if (!overridePrompt) {
+      setPrompt('');
+      setAttachedImages([]);
+    }
     setLoading(true);
     setLastRawResponse('');
 
@@ -483,6 +577,7 @@ export function PlaygroundView({
     try {
       const res = await fetch(req.url, {
         method: 'POST',
+        credentials: 'same-origin',
         headers,
         body: JSON.stringify(req.body),
         signal: ctrl.signal,
@@ -1049,10 +1144,13 @@ export function PlaygroundView({
         {/* Console Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3">
           <div className="flex flex-wrap items-center gap-3">
-            <div className="inline-flex rounded-lg bg-zinc-950 p-0.5">
+            <div className="inline-flex flex-wrap rounded-lg bg-zinc-950 p-0.5">
               {(
                 [
-                  { id: 'chat' as const, label: 'Chat' },
+                  { id: 'chat' as const, label: 'Chat & Vision' },
+                  { id: 'images' as const, label: 'Images' },
+                  { id: 'embeddings' as const, label: 'Embeddings' },
+                  { id: 'audio' as const, label: 'Audio' },
                   { id: 'raw' as const, label: 'Raw wire' },
                   { id: 'curl' as const, label: 'cURL' },
                 ] as const
@@ -1191,6 +1289,19 @@ export function PlaygroundView({
                           </div>
                         )}
 
+                        {turn.images && turn.images.length > 0 && (
+                          <div className="mb-2 flex flex-wrap gap-2">
+                            {turn.images.map((img) => (
+                              <img
+                                key={img.id}
+                                src={img.dataUrl}
+                                alt={img.name}
+                                className="h-20 w-20 rounded-lg border border-zinc-700 object-cover"
+                              />
+                            ))}
+                          </div>
+                        )}
+
                         {turn.content && (
                           <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed">
                             {turn.content}
@@ -1220,6 +1331,15 @@ export function PlaygroundView({
                 </div>
               )}
             </div>
+          )}
+
+          {(consoleTab === 'images' || consoleTab === 'embeddings' || consoleTab === 'audio') && (
+            <MultimodalStudioPanel
+              mode={consoleTab}
+              model={model.trim() || 'auto'}
+              endpointSlug={endpointSlug}
+              apiKey={apiKey}
+            />
           )}
 
           {consoleTab === 'raw' && (
@@ -1290,8 +1410,27 @@ export function PlaygroundView({
           )}
         </div>
 
-        {/* Composer */}
+        {/* Composer (Chat / Raw / cURL modes) */}
+        {(consoleTab === 'chat' || consoleTab === 'raw' || consoleTab === 'curl') && (
         <div className="border-t border-zinc-800 p-4">
+          {attachedImages.length > 0 && (
+            <div className="mb-2.5 flex flex-wrap gap-2">
+              {attachedImages.map((img) => (
+                <div key={img.id} className="relative h-14 w-14 overflow-hidden rounded-lg border border-zinc-700">
+                  <img src={img.dataUrl} alt={img.name} className="h-full w-full object-cover" />
+                  <button
+                    type="button"
+                    onClick={() => setAttachedImages((prev) => prev.filter((x) => x.id !== img.id))}
+                    aria-label={`Remove ${img.name}`}
+                    className="absolute top-0.5 right-0.5 rounded-full bg-black/75 p-0.5 text-zinc-200 hover:text-red-400"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <textarea
             rows={3}
             aria-label="Prompt message"
@@ -1309,6 +1448,20 @@ export function PlaygroundView({
 
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-3 text-xs text-zinc-500">
+              <label className="omni-press inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100">
+                <ImageIcon className="h-3.5 w-3.5 text-zinc-400" />
+                <span>Attach image</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleAttachImages(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
               <span className="font-mono tabular-nums">~{estimateTokens(prompt)} tokens</span>
               {turns.length > 0 && !loading && (
                 <button
@@ -1335,7 +1488,7 @@ export function PlaygroundView({
             ) : (
               <button
                 type="button"
-                disabled={!prompt.trim()}
+                disabled={!prompt.trim() && attachedImages.length === 0}
                 onClick={() => void handleSend()}
                 className="omni-press inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-45"
               >
@@ -1344,6 +1497,7 @@ export function PlaygroundView({
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

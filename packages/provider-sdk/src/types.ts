@@ -226,6 +226,35 @@ export interface IRImageGenerationResponse {
   data: Array<{ url?: string; b64_json?: string; revised_prompt?: string }>;
 }
 
+export interface IRAudioSpeechRequest {
+  model: string;
+  input: string;
+  voice: string;
+  response_format?: 'mp3' | 'opus' | 'aac' | 'flac' | 'wav' | 'pcm';
+  speed?: number;
+}
+
+export interface IRAudioSpeechResponse {
+  bytes: Uint8Array;
+  contentType: string;
+}
+
+export interface IRAudioTranscriptionRequest {
+  model: string;
+  file: Blob;
+  fileName: string;
+  language?: string;
+  prompt?: string;
+  response_format?: 'json' | 'text' | 'srt' | 'verbose_json' | 'vtt';
+  temperature?: number;
+}
+
+export interface IRAudioTranscriptionResponse {
+  text: string;
+  contentType: string;
+  raw?: unknown;
+}
+
 export type MediaCallResult<T> =
   | { ok: true; data: T; usageTokens: number }
   | {
@@ -245,6 +274,8 @@ export interface ProviderModule {
   chat(req: IRRequest, ctx: CallContext): AsyncIterable<IREvent>;
   embeddings?(req: IREmbeddingRequest, ctx: CallContext): Promise<MediaCallResult<IREmbeddingResponse>>;
   images?(req: IRImageGenerationRequest, ctx: CallContext): Promise<MediaCallResult<IRImageGenerationResponse>>;
+  speech?(req: IRAudioSpeechRequest, ctx: CallContext): Promise<MediaCallResult<IRAudioSpeechResponse>>;
+  transcriptions?(req: IRAudioTranscriptionRequest, ctx: CallContext): Promise<MediaCallResult<IRAudioTranscriptionResponse>>;
   classifyError?(err: UpstreamErrorInfo): ErrorClass | undefined;
   fetchQuota?(ctx: CallContext): Promise<ProviderQuotaSnapshot[]>;
   healthCheck?(ctx: CallContext): Promise<{ ok: boolean; latencyMs: number; message?: string; modelsCount?: number }>;

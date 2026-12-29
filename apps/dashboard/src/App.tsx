@@ -243,7 +243,7 @@ export default function App() {
           </div>
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold tracking-tight text-zinc-50">Omni-RedRouter</div>
-            <div className="font-mono text-[11px] text-zinc-500">v0.1.0</div>
+            <div className="font-mono text-[11px] text-zinc-500">v{ov?.system.version ?? '0.2.0'}</div>
           </div>
         </div>
         {isDrawer && (
@@ -1344,8 +1344,6 @@ function ProvidersView({
           </div>
         </div>
       )}
-      {/* Global Bottom-Right Animated Update Notification Widget */}
-      <UpdateBeacon />
     </div>
   );
 }
@@ -1657,8 +1655,6 @@ function CombosView({
           )}
         </div>
       </div>
-      {/* Global Bottom-Right Animated Update Notification Widget */}
-      <UpdateBeacon />
     </div>
   );
 }

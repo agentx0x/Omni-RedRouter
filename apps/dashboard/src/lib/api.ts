@@ -149,6 +149,7 @@ export interface OverviewData {
     }>;
   }>;
   system: {
+    version?: string;
     uptimeSec: number;
     memoryRssMb: number;
     providersCount: number;

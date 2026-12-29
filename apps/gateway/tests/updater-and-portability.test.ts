@@ -153,6 +153,87 @@ describe('@omni/gateway self-update & account portability', () => {
     runtime.close();
   });
 
+  it('caches compare ETag (304 Not Modified) and triggers stale-while-revalidate refresh on status reads', async () => {
+    let compareCalls = 0;
+    let sawIfNoneMatch: string | null = null;
+    const emitted: string[] = [];
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url.endsWith('/releases/latest')) {
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
+      if (url.includes('/compare/')) {
+        compareCalls += 1;
+        sawIfNoneMatch = headers['If-None-Match'] ?? null;
+        if (compareCalls === 1) {
+          return new Response(
+            JSON.stringify({ status: 'identical', ahead_by: 0, commits: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/json', etag: '"cmp-v1"' } }
+          );
+        }
+        if (compareCalls === 2) {
+          // 304 Not Modified reuses cached payload with zero rate-limit cost
+          return new Response(null, { status: 304 });
+        }
+        // 3rd call: new commit pushed on main
+        return new Response(
+          JSON.stringify({
+            status: 'ahead',
+            ahead_by: 1,
+            html_url: 'https://github.com/agentx0x/Omni-RedRouter/compare/1111111...main',
+            commits: [
+              { sha: 'eee333399999', html_url: 'https://github.com/c/3', commit: { message: 'feat: live auto push', author: { name: 'dev', date: '2026-12-29T02:00:00Z' } } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', etag: '"cmp-v2"' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const mockExec: ExecCommandFn = async (_cmd, args) => {
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { stdout: '11111112222222\n', stderr: '' };
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { stdout: 'main\n', stderr: '' };
+      return { stdout: '', stderr: '' };
+    };
+
+    const runtime = new OmniRuntime({
+      dataDir: ':memory:',
+      watchPlugins: false,
+      fetchImpl: mockFetch,
+      updateExecImpl: mockExec,
+      installModeOverride: 'git',
+    });
+    runtime.eventBus.subscribe((ev) => {
+      if (ev.type === 'update.available') emitted.push(ev.latestRef);
+    });
+
+    // 1st check: up to date, captures ETag
+    const c1 = await runtime.updater.checkForUpdates();
+    expect(c1.updateAvailable).toBe(false);
+    expect(compareCalls).toBe(1);
+
+    // 2nd check: sends If-None-Match and handles 304 Not Modified cleanly
+    const c2 = await runtime.updater.checkForUpdates();
+    expect(c2.updateAvailable).toBe(false);
+    expect(sawIfNoneMatch).toBe('"cmp-v1"');
+    expect(compareCalls).toBe(2);
+
+    // Stale refresh (maxAgeMs=0) triggers background check and emits update.available SSE event
+    const triggered = runtime.updater.triggerBackgroundRefreshIfStale(0, { allowWhenPollingInactive: true });
+    expect(triggered).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const st = runtime.updater.getStatus();
+    expect(st.check?.updateAvailable).toBe(true);
+    expect(st.check?.latestRef).toBe('eee3333');
+    expect(emitted).toContain('eee3333');
+
+    runtime.close();
+  });
+
   it('snapshots SQLite DB, runs safe update pipeline, and rolls back automatically on build failure', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-updater-test-'));
     try {

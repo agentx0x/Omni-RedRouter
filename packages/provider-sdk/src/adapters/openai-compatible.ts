@@ -1,5 +1,9 @@
 import type {
   CallContext,
+  IRAudioSpeechRequest,
+  IRAudioSpeechResponse,
+  IRAudioTranscriptionRequest,
+  IRAudioTranscriptionResponse,
   IREmbeddingRequest,
   IREmbeddingResponse,
   IREvent,
@@ -19,6 +23,8 @@ export interface OpenAICompatibleOptions {
   modelsPath?: string; // defaults to '/models'
   embeddingsPath?: string; // defaults to '/embeddings'
   imagesPath?: string; // defaults to '/images/generations'
+  speechPath?: string; // defaults to '/audio/speech'
+  transcriptionsPath?: string; // defaults to '/audio/transcriptions'
   authHeader?: string; // defaults to 'Authorization'
   authPrefix?: string; // defaults to 'Bearer '
   headers?: (ctx: CallContext, req: IRRequest) => Record<string, string>;
@@ -472,6 +478,132 @@ export function openAICompatible(opts: OpenAICompatibleOptions) {
         }
         const data = (await res.json()) as IRImageGenerationResponse;
         return { ok: true, data, usageTokens: 0 };
+      } catch (e) {
+        return {
+          ok: false,
+          status: 502,
+          errorClass: 'network',
+          message: e instanceof Error ? e.message : String(e),
+          retryable: true,
+        };
+      }
+    },
+
+    async speech(
+      req: IRAudioSpeechRequest,
+      ctx: CallContext
+    ): Promise<MediaCallResult<IRAudioSpeechResponse>> {
+      const base = resolveBase(ctx);
+      if (!base) {
+        return { ok: false, status: 400, errorClass: 'bad_request', message: 'Missing baseUrl', retryable: false };
+      }
+      const url = `${base}${opts.speechPath ?? '/audio/speech'}`;
+      try {
+        const res = await ctx.fetch(url, {
+          method: 'POST',
+          headers: buildHeaders(ctx),
+          body: JSON.stringify(req),
+          signal: ctx.signal,
+        });
+        ctx.onRateLimitHeaders?.(res.headers);
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => '');
+          let bodyJson: Record<string, unknown> | undefined;
+          try {
+            bodyJson = JSON.parse(bodyText) as Record<string, unknown>;
+          } catch {
+            // plain text
+          }
+          const errInfo: UpstreamErrorInfo = { status: res.status, bodyText, bodyJson };
+          const errorClass = opts.classifyError?.(errInfo) ?? defaultClassifyError(errInfo);
+          return {
+            ok: false,
+            status: res.status,
+            errorClass,
+            message: bodyText.slice(0, 400) || `Upstream HTTP ${res.status}`,
+            retryable: isRetryableErrorClass(errorClass),
+            retryAfterMs: parseRetryAfterMs(res.headers),
+          };
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const contentType = res.headers.get('content-type') || 'audio/mpeg';
+        const estTokens = Math.max(1, Math.ceil(req.input.length / 4));
+        return { ok: true, data: { bytes: buf, contentType }, usageTokens: estTokens };
+      } catch (e) {
+        return {
+          ok: false,
+          status: 502,
+          errorClass: 'network',
+          message: e instanceof Error ? e.message : String(e),
+          retryable: true,
+        };
+      }
+    },
+
+    async transcriptions(
+      req: IRAudioTranscriptionRequest,
+      ctx: CallContext
+    ): Promise<MediaCallResult<IRAudioTranscriptionResponse>> {
+      const base = resolveBase(ctx);
+      if (!base) {
+        return { ok: false, status: 400, errorClass: 'bad_request', message: 'Missing baseUrl', retryable: false };
+      }
+      const url = `${base}${opts.transcriptionsPath ?? '/audio/transcriptions'}`;
+      try {
+        const form = new FormData();
+        form.append('file', req.file, req.fileName || 'audio.wav');
+        form.append('model', req.model);
+        if (req.language) form.append('language', req.language);
+        if (req.prompt) form.append('prompt', req.prompt);
+        if (req.response_format) form.append('response_format', req.response_format);
+        if (typeof req.temperature === 'number') form.append('temperature', String(req.temperature));
+
+        // Omit Content-Type so fetch sets multipart/form-data boundary automatically
+        const headers = buildHeaders(ctx);
+        delete headers['Content-Type'];
+
+        const res = await ctx.fetch(url, {
+          method: 'POST',
+          headers,
+          body: form,
+          signal: ctx.signal,
+        });
+        ctx.onRateLimitHeaders?.(res.headers);
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => '');
+          let bodyJson: Record<string, unknown> | undefined;
+          try {
+            bodyJson = JSON.parse(bodyText) as Record<string, unknown>;
+          } catch {
+            // plain text
+          }
+          const errInfo: UpstreamErrorInfo = { status: res.status, bodyText, bodyJson };
+          const errorClass = opts.classifyError?.(errInfo) ?? defaultClassifyError(errInfo);
+          return {
+            ok: false,
+            status: res.status,
+            errorClass,
+            message: bodyText.slice(0, 400) || `Upstream HTTP ${res.status}`,
+            retryable: isRetryableErrorClass(errorClass),
+            retryAfterMs: parseRetryAfterMs(res.headers),
+          };
+        }
+        const contentType = res.headers.get('content-type') || 'application/json';
+        if (contentType.includes('application/json')) {
+          const raw = (await res.json()) as { text?: string };
+          const text = typeof raw.text === 'string' ? raw.text : JSON.stringify(raw);
+          return {
+            ok: true,
+            data: { text, contentType, raw },
+            usageTokens: Math.max(1, Math.ceil(text.length / 4)),
+          };
+        }
+        const text = await res.text();
+        return {
+          ok: true,
+          data: { text, contentType },
+          usageTokens: Math.max(1, Math.ceil(text.length / 4)),
+        };
       } catch (e) {
         return {
           ok: false,

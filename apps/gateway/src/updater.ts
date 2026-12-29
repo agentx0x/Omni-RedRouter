@@ -165,6 +165,17 @@ function createIdleJob(): UpdateJobState {
   };
 }
 
+interface GitHubComparePayload {
+  status?: string;
+  ahead_by?: number;
+  html_url?: string;
+  commits?: Array<{
+    sha?: string;
+    html_url?: string;
+    commit?: { message?: string; author?: { name?: string; date?: string } };
+  }>;
+}
+
 export class UpdateService {
   private readonly db: OmniDatabase;
   private readonly repos: OmniRepositories;
@@ -181,8 +192,13 @@ export class UpdateService {
   private lastCheck: UpdateCheckResult | null = null;
   private releaseEtag: string | null = null;
   private cachedReleasePayload: Record<string, unknown> | null = null;
+  private release404CheckedAt = 0;
+  private compareEtag: string | null = null;
+  private cachedCompareCommit: string | null = null;
+  private cachedComparePayload: GitHubComparePayload | null = null;
   private job: UpdateJobState = createIdleJob();
   private checkInFlight: Promise<UpdateCheckResult> | null = null;
+  private pollingActive = false;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -213,6 +229,9 @@ export class UpdateService {
     this.repos.setSetting('update_auto_check', enabled);
     if (this.lastCheck) {
       this.lastCheck = { ...this.lastCheck, autoCheckEnabled: enabled };
+    }
+    if (enabled && this.pollingActive) {
+      this.triggerBackgroundRefreshIfStale(5 * 60_000);
     }
   }
 
@@ -263,8 +282,12 @@ export class UpdateService {
 
   startBackgroundPolling(opts: { initialDelayMs?: number; intervalMs?: number } = {}): void {
     this.stopBackgroundPolling();
-    const initialDelay = opts.initialDelayMs ?? 15_000;
-    const intervalMs = opts.intervalMs ?? 6 * 3600_000;
+    this.pollingActive = true;
+    const envInterval = Number(process.env.OMNI_UPDATE_INTERVAL_MS);
+    const defaultIntervalMs =
+      Number.isFinite(envInterval) && envInterval >= 60_000 ? envInterval : 15 * 60_000;
+    const initialDelay = opts.initialDelayMs ?? 10_000;
+    const intervalMs = opts.intervalMs ?? defaultIntervalMs;
 
     this.startupTimer = setTimeout(() => {
       if (this.isAutoCheckEnabled()) {
@@ -282,6 +305,7 @@ export class UpdateService {
   }
 
   stopBackgroundPolling(): void {
+    this.pollingActive = false;
     if (this.startupTimer) {
       clearTimeout(this.startupTimer);
       this.startupTimer = null;
@@ -290,6 +314,19 @@ export class UpdateService {
       clearInterval(this.intervalTimer);
       this.intervalTimer = null;
     }
+  }
+
+  /**
+   * Non-blocking stale-while-revalidate refresh triggered when a client opens or focuses the dashboard.
+   * Safe against rate limits because GitHub conditional ETag (304 Not Modified) responses cost zero quota.
+   */
+  triggerBackgroundRefreshIfStale(maxAgeMs = 5 * 60_000, opts: { allowWhenPollingInactive?: boolean } = {}): boolean {
+    if (!this.pollingActive && !opts.allowWhenPollingInactive) return false;
+    if (!this.isAutoCheckEnabled()) return false;
+    if (this.checkInFlight) return false;
+    if (this.lastCheck && Date.now() - this.lastCheck.checkedAt < maxAgeMs) return false;
+    void this.checkForUpdates().catch(() => {});
+    return true;
   }
 
   private async getLocalGitInfo(installMode: InstallMode): Promise<{ commit: string | null; fullCommit: string | null; branch: string | null }> {
@@ -369,25 +406,31 @@ export class UpdateService {
     };
 
     try {
-      // 1. Check latest GitHub Release first
+      // 1. Check latest GitHub Release first (short negative-cache on 404 when not forced to save rate limit)
       let releaseData: Record<string, unknown> | null = null;
-      const relUrl = `https://api.github.com/repos/${this.repoSlug}/releases/latest`;
-      const relRes = await this.fetchImpl(relUrl, {
-        headers: this.githubHeaders(currentVersion, force ? null : this.releaseEtag),
-      });
+      const skipRelease404 = !force && this.release404CheckedAt > 0 && Date.now() - this.release404CheckedAt < 10 * 60_000;
+      if (!skipRelease404) {
+        const relUrl = `https://api.github.com/repos/${this.repoSlug}/releases/latest`;
+        const relRes = await this.fetchImpl(relUrl, {
+          headers: this.githubHeaders(currentVersion, force ? null : this.releaseEtag),
+        });
 
-      if (relRes.status === 304 && this.cachedReleasePayload) {
-        releaseData = this.cachedReleasePayload;
-      } else if (relRes.ok) {
-        releaseData = (await relRes.json()) as Record<string, unknown>;
-        this.cachedReleasePayload = releaseData;
-        this.releaseEtag = relRes.headers.get('etag');
-      } else if (relRes.status !== 404) {
-        const rateLimitRem = relRes.headers.get('x-ratelimit-remaining');
-        if (relRes.status === 403 && rateLimitRem === '0') {
-          base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
-          this.lastCheck = base;
-          return base;
+        if (relRes.status === 304 && this.cachedReleasePayload) {
+          releaseData = this.cachedReleasePayload;
+        } else if (relRes.ok) {
+          releaseData = (await relRes.json()) as Record<string, unknown>;
+          this.cachedReleasePayload = releaseData;
+          this.releaseEtag = relRes.headers.get('etag');
+          this.release404CheckedAt = 0;
+        } else if (relRes.status === 404) {
+          this.release404CheckedAt = Date.now();
+        } else {
+          const rateLimitRem = relRes.headers.get('x-ratelimit-remaining');
+          if (relRes.status === 403 && rateLimitRem === '0') {
+            base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
+            this.lastCheck = base;
+            return base;
+          }
         }
       }
 
@@ -462,24 +505,28 @@ export class UpdateService {
         }
       }
 
-      // 2. Fallback: compare local commit against origin main branch
+      // 2. Fallback: compare local commit against origin main branch (with ETag 304 caching)
       const targetBranch = 'main';
       if (gitInfo.fullCommit) {
+        const sameCommit = this.cachedCompareCommit === gitInfo.fullCommit;
         const cmpRes = await this.fetchImpl(
           `https://api.github.com/repos/${this.repoSlug}/compare/${gitInfo.fullCommit}...${targetBranch}`,
-          { headers: this.githubHeaders(currentVersion) }
+          { headers: this.githubHeaders(currentVersion, !force && sameCommit ? this.compareEtag : null) }
         );
-        if (cmpRes.ok) {
-          const cmp = (await cmpRes.json()) as {
-            status?: string;
-            ahead_by?: number;
-            html_url?: string;
-            commits?: Array<{
-              sha?: string;
-              html_url?: string;
-              commit?: { message?: string; author?: { name?: string; date?: string } };
-            }>;
-          };
+        let cmp: GitHubComparePayload | null = null;
+
+        if (cmpRes.status === 304 && sameCommit && this.cachedComparePayload) {
+          cmp = this.cachedComparePayload;
+        } else if (cmpRes.ok) {
+          cmp = (await cmpRes.json()) as GitHubComparePayload;
+          this.cachedCompareCommit = gitInfo.fullCommit;
+          this.cachedComparePayload = cmp;
+          this.compareEtag = cmpRes.headers.get('etag');
+        } else if (cmpRes.status === 403 && cmpRes.headers.get('x-ratelimit-remaining') === '0') {
+          base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
+        }
+
+        if (cmp) {
           const aheadBy = Number(cmp.ahead_by ?? 0);
           if ((cmp.status === 'ahead' || cmp.status === 'diverged') && aheadBy > 0 && Array.isArray(cmp.commits) && cmp.commits.length > 0) {
             const newest = cmp.commits[cmp.commits.length - 1]!;
@@ -523,8 +570,6 @@ export class UpdateService {
             }
             return result;
           }
-        } else if (cmpRes.status === 403 && cmpRes.headers.get('x-ratelimit-remaining') === '0') {
-          base.error = 'GitHub API rate limit reached. Set GITHUB_TOKEN or try again later.';
         }
       }
 
