@@ -874,7 +874,8 @@ function ProvidersView({
     const params = new URLSearchParams(window.location.search);
     const pid = params.get('provider');
     if (!pid) return null;
-    const dtab = params.get('drawerTab') === 'models' ? 'models' : 'accounts';
+    const rawTab = params.get('drawerTab');
+    const dtab: ProviderDrawerTab = rawTab === 'models' ? 'models' : rawTab === 'limits' ? 'limits' : 'accounts';
     return { providerId: pid, showAdd: false, tab: dtab };
   });
   const [testingProviders, setTestingProviders] = useState<Set<string>>(() => new Set());
@@ -893,8 +894,11 @@ function ProvidersView({
 
     if (drawerState) {
       url.searchParams.set('provider', drawerState.providerId);
-      if (drawerState.tab === 'models') url.searchParams.set('drawerTab', 'models');
-      else url.searchParams.delete('drawerTab');
+      if (drawerState.tab === 'models' || drawerState.tab === 'limits') {
+        url.searchParams.set('drawerTab', drawerState.tab);
+      } else {
+        url.searchParams.delete('drawerTab');
+      }
     } else {
       url.searchParams.delete('provider');
       url.searchParams.delete('drawerTab');

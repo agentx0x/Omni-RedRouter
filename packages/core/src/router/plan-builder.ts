@@ -1,3 +1,4 @@
+import type { RateOverflowAction } from '@omni/provider-sdk';
 import type { BudgetEngine } from '../budget/budget-engine.ts';
 import type { PluginRegistry } from '../plugins/registry.ts';
 import type { CircuitBreakerMap } from './circuit-breaker.ts';
@@ -46,6 +47,8 @@ export interface RouteCandidate {
   model: string;
   stepIndex: number;
   reason?: string;
+  queuedWaitMs?: number;
+  overflow?: RateOverflowAction;
 }
 
 export interface PlanResult {
@@ -108,6 +111,7 @@ export class RoutePlanner {
       const matchingConns = params.connections.filter((c) => c.providerId === providerId);
       const strategy = (step.strategy ?? combo?.strategy ?? 'priority') as RoutingStrategy;
       const ordered = this.orderConnections(matchingConns, `${providerId}:${model}`, model, strategy, params.budget, now);
+      const stepCandidates: RouteCandidate[] = [];
 
       for (const conn of ordered) {
         const dedupKey = `${conn.id}::${model}`;
@@ -149,7 +153,7 @@ export class RoutePlanner {
         ];
         if (params.apiKeyId) candidateScopes.push(`apikey:${params.apiKeyId}`);
         if (params.endpointId) candidateScopes.push(`endpoint:${params.endpointId}`);
-        const capCheck = params.budget.isHardCapped(candidateScopes, now);
+        const capCheck = params.budget.isHardCapped(candidateScopes, now, { allowQueued: true });
         if (capCheck.capped) {
           skipped.push({
             connectionId: conn.id,
@@ -159,16 +163,48 @@ export class RoutePlanner {
           });
           continue;
         }
-        candidates.push({ connection: conn, providerId, model, stepIndex: stepIdx });
+        stepCandidates.push({
+          connection: conn,
+          providerId,
+          model,
+          stepIndex: stepIdx,
+          queuedWaitMs: capCheck.queuedWaitMs ?? 0,
+          overflow: capCheck.overflow,
+        });
+      }
+
+      // Within the same step, prefer immediately ready accounts over temporarily paced failover_then_queue accounts
+      // (while preserving strict order for `overflow: 'queue'` accounts).
+      if (stepCandidates.length > 1) {
+        const readyOrStrict: RouteCandidate[] = [];
+        const pacedFailover: RouteCandidate[] = [];
+        for (const c of stepCandidates) {
+          if ((c.queuedWaitMs ?? 0) > 0 && c.overflow !== 'queue') {
+            pacedFailover.push(c);
+          } else {
+            readyOrStrict.push(c);
+          }
+        }
+        pacedFailover.sort((a, b) => (a.queuedWaitMs ?? 0) - (b.queuedWaitMs ?? 0));
+        candidates.push(...readyOrStrict, ...pacedFailover);
+      } else {
+        candidates.push(...stepCandidates);
       }
     }
 
-    // Apply sticky session affinity if enabled
+    // Apply sticky session affinity if enabled (skip pinning if the pinned account is currently paced while an immediate slot exists)
     if (params.sessionId && (combo?.stickySession ?? true)) {
       const pin = this.sessionPins.get(params.sessionId);
       if (pin) {
         const idx = candidates.findIndex((c) => c.connection.id === pin.connectionId);
-        if (idx > 0) {
+        const pinnedCand = idx > 0 ? candidates[idx] : undefined;
+        const firstCand = candidates[0];
+        const canPin =
+          pinnedCand &&
+          ((pinnedCand.queuedWaitMs ?? 0) === 0 ||
+            pinnedCand.overflow === 'queue' ||
+            (firstCand && (firstCand.queuedWaitMs ?? 0) > 0));
+        if (canPin && idx > 0) {
           const [pinned] = candidates.splice(idx, 1);
           if (pinned) candidates.unshift(pinned);
         }

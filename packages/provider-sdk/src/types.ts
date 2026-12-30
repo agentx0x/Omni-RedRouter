@@ -128,6 +128,9 @@ export interface AuthFieldSpec {
   options?: Array<{ label: string; value: string }>;
 }
 
+export type RatePacingMode = 'smooth' | 'burst';
+export type RateOverflowAction = 'failover_then_queue' | 'queue' | 'reject';
+
 export interface DefaultBudgetWindow {
   id: string;
   kind: 'rate' | 'rolling' | 'calendar' | 'concurrency';
@@ -136,6 +139,16 @@ export interface DefaultBudgetWindow {
   periodSeconds?: number;
   calendarPeriod?: 'day' | 'week' | 'month';
   resetTimeUtc?: string;
+  /** Spacing mode for rate windows: 'smooth' spaces dispatches evenly across the window; 'burst' allows full window burst. */
+  pacing?: RatePacingMode;
+  /** Optional explicit minimum spacing (ms) between dispatches. Overrides derived smooth interval when > 0. */
+  minIntervalMs?: number;
+  /** Behavior when a rate/concurrency window is temporarily full. */
+  overflow?: RateOverflowAction;
+  /** Maximum queue wait duration in ms before failing over or rejecting (default 45000). */
+  maxQueueWaitMs?: number;
+  /** Maximum queued waiters per scope before fast-rejecting (default 50). */
+  maxQueueDepth?: number;
 }
 
 export interface ProviderQuotaSnapshot {

@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowRight,
   ChevronDown,
+  Clock,
   Cpu,
   Gauge,
   Globe,
@@ -35,6 +36,8 @@ import {
   type EnrichedBudgetItem,
   type OverviewData,
   type ProviderItem,
+  type RateOverflowAction,
+  type RatePacingMode,
 } from '../lib/api';
 import { ProviderEmblem } from './ProviderEmblem';
 import type { ApiKeyItem, EndpointItem } from './EndpointsView';
@@ -42,7 +45,17 @@ import type { ApiKeyItem, EndpointItem } from './EndpointsView';
 type TargetTab = 'provider' | 'apikey' | 'endpoint' | 'global';
 type AccountMode = 'provider_each' | 'account' | 'provider';
 type StatusFilter = 'all' | 'active' | 'draining' | 'capped' | 'paused';
-type WindowPresetKey = 'daily' | 'weekly' | 'monthly' | 'rolling_5h' | 'rolling_1h' | 'rate_1m' | 'concurrency';
+type WindowPresetKey =
+  | 'daily'
+  | 'weekly'
+  | 'monthly'
+  | 'rolling_5h'
+  | 'rolling_1h'
+  | 'rate_1m'
+  | 'rate_10s'
+  | 'rate_1s'
+  | 'rate_custom'
+  | 'concurrency';
 
 interface DraftWindow {
   id: string;
@@ -50,6 +63,10 @@ interface DraftWindow {
   unit: 'tokens' | 'requests' | 'usd' | 'concurrent';
   limitInput: string;
   resetTimeUtc: string;
+  customSeconds: string;
+  pacing: RatePacingMode;
+  overflow: RateOverflowAction;
+  maxWaitSec: string;
 }
 
 const QUICK_PRESETS: Array<{
@@ -58,14 +75,19 @@ const QUICK_PRESETS: Array<{
   preset: WindowPresetKey;
   value: string;
   mode: 'hard' | 'soft';
+  pacing?: RatePacingMode;
+  overflow?: RateOverflowAction;
+  maxWaitSec?: string;
 }> = [
+  { label: '10 RPM · Smooth', unit: 'requests', preset: 'rate_1m', value: '10', mode: 'hard', pacing: 'smooth', overflow: 'failover_then_queue', maxWaitSec: '45' },
+  { label: '25 RPM · Smooth', unit: 'requests', preset: 'rate_1m', value: '25', mode: 'hard', pacing: 'smooth', overflow: 'failover_then_queue', maxWaitSec: '45' },
+  { label: '1 RPS · Smooth', unit: 'requests', preset: 'rate_1s', value: '1', mode: 'hard', pacing: 'smooth', overflow: 'failover_then_queue', maxWaitSec: '45' },
+  { label: '2 Concurrent · Queue', unit: 'concurrent', preset: 'concurrency', value: '2', mode: 'hard', overflow: 'failover_then_queue', maxWaitSec: '45' },
   { label: '250K / day', unit: 'tokens', preset: 'daily', value: '250K', mode: 'hard' },
   { label: '1M / day', unit: 'tokens', preset: 'daily', value: '1M', mode: 'hard' },
   { label: '1.5M / day UTC', unit: 'tokens', preset: 'daily', value: '1.5M', mode: 'hard' },
   { label: '500K / 5h', unit: 'tokens', preset: 'rolling_5h', value: '500K', mode: 'hard' },
-  { label: '100 req / hr', unit: 'requests', preset: 'rolling_1h', value: '100', mode: 'hard' },
   { label: '$5 / day', unit: 'usd', preset: 'daily', value: '5', mode: 'hard' },
-  { label: '10 concurrent', unit: 'concurrent', preset: 'concurrency', value: '10', mode: 'hard' },
 ];
 
 function parseCompactNumber(raw: string): number {
@@ -88,6 +110,10 @@ function formatUnitValue(val: number, unit: string): string {
   return `${formatCompact(val)} tok`;
 }
 
+function isRatePreset(preset: WindowPresetKey): boolean {
+  return preset === 'rate_1s' || preset === 'rate_10s' || preset === 'rate_1m' || preset === 'rate_custom';
+}
+
 function describeWindowSpec(w: BudgetWindowSpec): string {
   if (w.kind === 'concurrency') return 'Concurrency';
   if (w.kind === 'calendar') {
@@ -99,22 +125,27 @@ function describeWindowSpec(w: BudgetWindowSpec): string {
     const hrs = Math.round((secs / 3600) * 10) / 10;
     return `Rolling ${hrs}h`;
   }
-  if (secs >= 60) {
-    return `${Math.round(secs / 60)}m rate`;
-  }
-  return `${secs}s rate`;
+  if (secs === 60) return 'Per Minute (RPM)';
+  if (secs === 1) return 'Per Second (RPS)';
+  if (secs > 60 && secs % 60 === 0) return `${Math.round(secs / 60)}m rate`;
+  return `Every ${secs}s`;
 }
 
 function windowSpecToDraft(w: BudgetWindowSpec): DraftWindow {
   let preset: WindowPresetKey = 'daily';
+  let customSeconds = '60';
   if (w.kind === 'concurrency') preset = 'concurrency';
   else if (w.kind === 'calendar') {
     preset = w.calendarPeriod === 'month' ? 'monthly' : w.calendarPeriod === 'week' ? 'weekly' : 'daily';
   } else {
     const secs = w.periodSeconds ?? 60;
+    customSeconds = String(secs);
     if (secs >= 14400) preset = 'rolling_5h';
     else if (secs >= 1800) preset = 'rolling_1h';
-    else preset = 'rate_1m';
+    else if (secs === 60) preset = 'rate_1m';
+    else if (secs === 10) preset = 'rate_10s';
+    else if (secs === 1) preset = 'rate_1s';
+    else preset = 'rate_custom';
   }
   return {
     id: w.id,
@@ -122,18 +153,28 @@ function windowSpecToDraft(w: BudgetWindowSpec): DraftWindow {
     unit: w.kind === 'concurrency' ? 'concurrent' : w.unit,
     limitInput: String(w.limit),
     resetTimeUtc: w.resetTimeUtc ?? '00:00',
+    customSeconds,
+    pacing: w.pacing ?? 'smooth',
+    overflow: w.overflow ?? (w.kind === 'rate' || w.kind === 'concurrency' ? 'failover_then_queue' : 'reject'),
+    maxWaitSec: String(Math.round((w.maxQueueWaitMs ?? 45_000) / 1000)),
   };
 }
 
 function draftToWindowSpec(d: DraftWindow, index: number): BudgetWindowSpec | null {
   const parsed = parseCompactNumber(d.limitInput);
   if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  const waitSec = Number(d.maxWaitSec);
+  const maxQueueWaitMs =
+    Number.isFinite(waitSec) && waitSec >= 1 ? Math.min(300_000, Math.round(waitSec * 1000)) : 45_000;
+
   if (d.preset === 'concurrency' || d.unit === 'concurrent') {
     return {
       id: d.id || `conc-${index + 1}`,
       kind: 'concurrency',
       unit: 'concurrent',
       limit: Math.max(1, Math.round(parsed)),
+      overflow: d.overflow,
+      maxQueueWaitMs: d.overflow === 'reject' ? undefined : maxQueueWaitMs,
     };
   }
   if (d.preset === 'daily' || d.preset === 'weekly' || d.preset === 'monthly') {
@@ -147,11 +188,33 @@ function draftToWindowSpec(d: DraftWindow, index: number): BudgetWindowSpec | nu
       resetTimeUtc: /^\d{2}:\d{2}$/.test(d.resetTimeUtc) ? d.resetTimeUtc : '00:00',
     };
   }
-  const periodSeconds = d.preset === 'rolling_5h' ? 18_000 : d.preset === 'rolling_1h' ? 3_600 : 60;
-  const kind = d.preset === 'rate_1m' ? 'rate' : 'rolling';
+  if (isRatePreset(d.preset)) {
+    const customSecs = Number(d.customSeconds);
+    const periodSeconds =
+      d.preset === 'rate_1s'
+        ? 1
+        : d.preset === 'rate_10s'
+          ? 10
+          : d.preset === 'rate_1m'
+            ? 60
+            : Number.isFinite(customSecs) && customSecs > 0
+              ? customSecs
+              : 60;
+    return {
+      id: d.id || `${d.preset}-${d.unit}-${index + 1}`,
+      kind: 'rate',
+      unit: d.unit,
+      limit: parsed,
+      periodSeconds,
+      pacing: d.unit === 'requests' ? d.pacing : undefined,
+      overflow: d.overflow,
+      maxQueueWaitMs: d.overflow === 'reject' ? undefined : maxQueueWaitMs,
+    };
+  }
+  const periodSeconds = d.preset === 'rolling_5h' ? 18_000 : 3_600;
   return {
     id: d.id || `${d.preset}-${d.unit}-${index + 1}`,
-    kind,
+    kind: 'rolling',
     unit: d.unit,
     limit: parsed,
     periodSeconds,
@@ -165,6 +228,10 @@ function defaultDraftWindow(): DraftWindow {
     unit: 'tokens',
     limitInput: '1M',
     resetTimeUtc: '00:00',
+    customSeconds: '60',
+    pacing: 'smooth',
+    overflow: 'failover_then_queue',
+    maxWaitSec: '45',
   };
 }
 
@@ -228,6 +295,7 @@ export function BudgetsView({
   const budgets = budgetsQ.data?.budgets ?? [];
   const defaultGuards = budgetsQ.data?.defaultGuards ?? [];
   const globalFreeze = budgetsQ.data?.globalFreeze ?? false;
+  const totalQueued = budgetsQ.data?.totalQueued ?? 0;
 
   const activeProviderId = useMemo(() => {
     if (sortedProviders.some((p) => p.manifest.id === selectedProviderId)) return selectedProviderId;
@@ -310,6 +378,9 @@ export function BudgetsView({
         preset: p.preset,
         unit: p.unit,
         limitInput: p.value,
+        pacing: p.pacing ?? first.pacing,
+        overflow: p.overflow ?? first.overflow,
+        maxWaitSec: p.maxWaitSec ?? first.maxWaitSec,
       };
       return [updated, ...prev.slice(1)];
     });
@@ -614,10 +685,10 @@ export function BudgetsView({
             valueClass: 'text-zinc-100',
           },
           {
-            title: 'Near drain',
-            value: String(summary.draining),
-            sub: 'Shifting traffic to fresher accounts',
-            valueClass: summary.draining > 0 ? 'text-amber-300' : 'text-zinc-100',
+            title: 'Near drain / queued',
+            value: totalQueued > 0 ? `${summary.draining} · ${totalQueued}q` : String(summary.draining),
+            sub: totalQueued > 0 ? `${totalQueued} request(s) paced smoothly in queue` : 'Shifting traffic to fresher accounts',
+            valueClass: totalQueued > 0 || summary.draining > 0 ? 'text-amber-300' : 'text-zinc-100',
           },
           {
             title: 'Exhausted pools',
@@ -1029,82 +1100,222 @@ export function BudgetsView({
                   )}
                 </div>
 
-                {windows.map((win, idx) => (
+                {windows.map((win, idx) => {
+                  const showPacingControls = isRatePreset(win.preset) || win.preset === 'concurrency';
+                  const parsedLim = parseCompactNumber(win.limitInput);
+                  const secsForSpacing =
+                    win.preset === 'rate_1s'
+                      ? 1
+                      : win.preset === 'rate_10s'
+                        ? 10
+                        : win.preset === 'rate_1m'
+                          ? 60
+                          : Number(win.customSeconds) || 60;
+                  const smoothGapSec =
+                    Number.isFinite(parsedLim) && parsedLim > 0 && secsForSpacing > 0
+                      ? secsForSpacing / parsedLim
+                      : null;
+
+                  return (
                   <div
                     key={idx}
-                    className="grid grid-cols-1 items-center gap-2 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-2 sm:grid-cols-12"
+                    className="space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-2.5"
                   >
-                    <input
-                      value={win.limitInput}
-                      onChange={(e) =>
-                        setWindows((prev) =>
-                          prev.map((w, i) => (i === idx ? { ...w, limitInput: e.target.value } : w))
-                        )
-                      }
-                      placeholder="1M or 500000"
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-red-500/60 sm:col-span-4"
-                    />
-                    <select
-                      value={win.unit}
-                      onChange={(e) => {
-                        const nextUnit = e.target.value as DraftWindow['unit'];
-                        setWindows((prev) =>
-                          prev.map((w, i) =>
-                            i === idx
-                              ? {
-                                  ...w,
-                                  unit: nextUnit,
-                                  preset: nextUnit === 'concurrent' ? 'concurrency' : w.preset === 'concurrency' ? 'daily' : w.preset,
-                                }
-                              : w
+                    <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+                      <input
+                        value={win.limitInput}
+                        onChange={(e) =>
+                          setWindows((prev) =>
+                            prev.map((w, i) => (i === idx ? { ...w, limitInput: e.target.value } : w))
                           )
-                        );
-                      }}
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none sm:col-span-3"
-                    >
-                      <option value="tokens">Tokens</option>
-                      <option value="requests">Requests</option>
-                      <option value="usd">USD ($)</option>
-                      <option value="concurrent">Concurrent</option>
-                    </select>
-                    <select
-                      value={win.preset}
-                      onChange={(e) => {
-                        const nextPreset = e.target.value as WindowPresetKey;
-                        setWindows((prev) =>
-                          prev.map((w, i) =>
-                            i === idx
-                              ? {
-                                  ...w,
-                                  preset: nextPreset,
-                                  unit: nextPreset === 'concurrency' ? 'concurrent' : w.unit === 'concurrent' ? 'tokens' : w.unit,
-                                }
-                              : w
-                          )
-                        );
-                      }}
-                      className={`${windows.length > 1 ? 'sm:col-span-4' : 'sm:col-span-5'} w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none`}
-                    >
-                      <option value="daily">Daily (UTC)</option>
-                      <option value="weekly">Weekly (UTC)</option>
-                      <option value="monthly">Monthly (UTC)</option>
-                      <option value="rolling_5h">Rolling 5h</option>
-                      <option value="rolling_1h">Rolling 1h</option>
-                      <option value="rate_1m">Per Minute</option>
-                      <option value="concurrency">Concurrency</option>
-                    </select>
-                    {windows.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setWindows((prev) => prev.filter((_, i) => i !== idx))}
-                        className="flex items-center justify-center rounded-lg p-1 text-zinc-500 hover:text-red-400 sm:col-span-1"
-                        title="Remove window"
+                        }
+                        placeholder="10 or 1M"
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-red-500/60 sm:col-span-4"
+                      />
+                      <select
+                        value={win.unit}
+                        onChange={(e) => {
+                          const nextUnit = e.target.value as DraftWindow['unit'];
+                          setWindows((prev) =>
+                            prev.map((w, i) =>
+                              i === idx
+                                ? {
+                                    ...w,
+                                    unit: nextUnit,
+                                    preset:
+                                      nextUnit === 'concurrent'
+                                        ? 'concurrency'
+                                        : nextUnit === 'requests' && w.preset === 'daily'
+                                          ? 'rate_1m'
+                                          : w.preset === 'concurrency'
+                                            ? 'daily'
+                                            : w.preset,
+                                    pacing: nextUnit === 'requests' ? 'smooth' : w.pacing,
+                                    overflow:
+                                      nextUnit === 'requests' || nextUnit === 'concurrent'
+                                        ? 'failover_then_queue'
+                                        : w.overflow,
+                                  }
+                                : w
+                            )
+                          );
+                        }}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none sm:col-span-3"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                        <option value="tokens">Tokens</option>
+                        <option value="requests">Requests</option>
+                        <option value="usd">USD ($)</option>
+                        <option value="concurrent">Concurrent</option>
+                      </select>
+                      <select
+                        value={win.preset}
+                        onChange={(e) => {
+                          const nextPreset = e.target.value as WindowPresetKey;
+                          setWindows((prev) =>
+                            prev.map((w, i) =>
+                              i === idx
+                                ? {
+                                    ...w,
+                                    preset: nextPreset,
+                                    unit:
+                                      nextPreset === 'concurrency'
+                                        ? 'concurrent'
+                                        : isRatePreset(nextPreset)
+                                          ? 'requests'
+                                          : w.unit === 'concurrent'
+                                            ? 'tokens'
+                                            : w.unit,
+                                    pacing: isRatePreset(nextPreset) ? 'smooth' : w.pacing,
+                                    overflow:
+                                      isRatePreset(nextPreset) || nextPreset === 'concurrency'
+                                        ? 'failover_then_queue'
+                                        : w.overflow,
+                                  }
+                                : w
+                            )
+                          );
+                        }}
+                        className={`${windows.length > 1 ? 'sm:col-span-4' : 'sm:col-span-5'} w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none`}
+                      >
+                        <option value="rate_1m">Per Minute (RPM)</option>
+                        <option value="rate_1s">Per Second (RPS)</option>
+                        <option value="rate_10s">Every 10s</option>
+                        <option value="rate_custom">Custom Interval</option>
+                        <option value="rolling_1h">Rolling 1h</option>
+                        <option value="rolling_5h">Rolling 5h</option>
+                        <option value="daily">Daily (UTC)</option>
+                        <option value="weekly">Weekly (UTC)</option>
+                        <option value="monthly">Monthly (UTC)</option>
+                        <option value="concurrency">Concurrency</option>
+                      </select>
+                      {windows.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setWindows((prev) => prev.filter((_, i) => i !== idx))}
+                          className="flex items-center justify-center rounded-lg p-1 text-zinc-500 hover:text-red-400 sm:col-span-1"
+                          title="Remove window"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {showPacingControls && (
+                      <div className="space-y-2 border-t border-zinc-800/70 pt-2 text-[11px]">
+                        {win.preset === 'rate_custom' && (
+                          <div className="flex items-center gap-2">
+                            <span className="text-zinc-400">Window interval:</span>
+                            <input
+                              type="number"
+                              min={0.5}
+                              step={0.5}
+                              value={win.customSeconds}
+                              onChange={(e) =>
+                                setWindows((prev) =>
+                                  prev.map((w, i) => (i === idx ? { ...w, customSeconds: e.target.value } : w))
+                                )
+                              }
+                              className="w-20 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-xs text-zinc-100 outline-none focus:border-red-500/60"
+                            />
+                            <span className="text-zinc-500">seconds</span>
+                          </div>
+                        )}
+
+                        {isRatePreset(win.preset) && win.unit === 'requests' && (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5">
+                              {(
+                                [
+                                  { id: 'smooth' as const, label: 'Smooth pacing' },
+                                  { id: 'burst' as const, label: 'Allow burst' },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setWindows((prev) =>
+                                      prev.map((w, i) => (i === idx ? { ...w, pacing: opt.id } : w))
+                                    )
+                                  }
+                                  className={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                                    win.pacing === opt.id
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : 'text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            {win.pacing === 'smooth' && smoothGapSec != null && (
+                              <span className="font-mono text-[10.5px] text-emerald-400 tabular-nums">
+                                ~{smoothGapSec >= 10 ? smoothGapSec.toFixed(0) : smoothGapSec.toFixed(1)}s spacing
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            value={win.overflow}
+                            onChange={(e) =>
+                              setWindows((prev) =>
+                                prev.map((w, i) =>
+                                  i === idx ? { ...w, overflow: e.target.value as RateOverflowAction } : w
+                                )
+                              )
+                            }
+                            className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-red-500/60"
+                          >
+                            <option value="failover_then_queue">Failover → Queue & wait</option>
+                            <option value="queue">Queue & wait first</option>
+                            <option value="reject">Reject immediately (429)</option>
+                          </select>
+                          {win.overflow !== 'reject' && (
+                            <label className="inline-flex shrink-0 items-center gap-1 text-zinc-400">
+                              <span>Max</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={300}
+                                value={win.maxWaitSec}
+                                onChange={(e) =>
+                                  setWindows((prev) =>
+                                    prev.map((w, i) => (i === idx ? { ...w, maxWaitSec: e.target.value } : w))
+                                  )
+                                }
+                                className="w-14 rounded-md border border-zinc-800 bg-zinc-900 px-1.5 py-1 font-mono text-[11px] text-zinc-100 outline-none focus:border-red-500/60"
+                              />
+                              <span>s</span>
+                            </label>
+                          )}
+                        </div>
+                      </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
 
               {/* Expandable Advanced Controls */}
@@ -1213,10 +1424,14 @@ export function BudgetsView({
                                 ...prev,
                                 {
                                   id: `win-${prev.length + 1}`,
-                                  preset: 'concurrency',
-                                  unit: 'concurrent',
-                                  limitInput: '15',
+                                  preset: 'rate_1m',
+                                  unit: 'requests',
+                                  limitInput: '10',
                                   resetTimeUtc: '00:00',
+                                  customSeconds: '60',
+                                  pacing: 'smooth',
+                                  overflow: 'failover_then_queue',
+                                  maxWaitSec: '45',
                                 },
                               ])
                             }
@@ -1455,10 +1670,29 @@ export function BudgetsView({
                         return (
                           <div key={w.id} className="space-y-1">
                             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span className="font-medium text-zinc-300">
-                                {describeWindowSpec(w)}
-                                {perAccountLabel && <span className="text-zinc-500">{perAccountLabel}</span>}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium text-zinc-300">
+                                  {describeWindowSpec(w)}
+                                  {perAccountLabel && <span className="text-zinc-500">{perAccountLabel}</span>}
+                                </span>
+                                {w.pacing === 'smooth' && (
+                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                                    Smooth{st?.minIntervalMs ? ` · ${(st.minIntervalMs / 1000).toFixed(1)}s` : ''}
+                                  </span>
+                                )}
+                                {(w.kind === 'rate' || w.kind === 'concurrency') && w.overflow && w.overflow !== 'reject' && (
+                                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                                    {w.overflow === 'queue' ? 'Queue' : 'Failover → Queue'} {Math.round((w.maxQueueWaitMs ?? 45_000) / 1000)}s
+                                  </span>
+                                )}
+                                {(st?.queuedCount ?? 0) > 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
+                                    <Clock className="h-3 w-3" />
+                                    {st!.queuedCount} queued
+                                    {st?.nextSlotInMs ? ` · ~${Math.ceil(st.nextSlotInMs / 1000)}s` : ''}
+                                  </span>
+                                )}
+                              </div>
                               <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
                                 <span className="text-zinc-200">
                                   {formatUnitValue(st?.used ?? 0, w.unit)} / {formatUnitValue(st?.limit ?? w.limit, w.unit)}

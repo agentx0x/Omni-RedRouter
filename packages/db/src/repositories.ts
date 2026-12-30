@@ -218,9 +218,14 @@ export interface BudgetWindowSpec {
   kind: 'rate' | 'rolling' | 'calendar' | 'concurrency';
   unit: 'tokens' | 'requests' | 'usd' | 'concurrent';
   limit: number;
-  periodSeconds?: number; // for rate/rolling (e.g. 60, 18000 for 5h)
+  periodSeconds?: number; // for rate/rolling (e.g. 1, 60, 18000 for 5h)
   calendarPeriod?: 'day' | 'week' | 'month';
   resetTimeUtc?: string; // "00:00"
+  pacing?: 'smooth' | 'burst';
+  minIntervalMs?: number;
+  overflow?: 'failover_then_queue' | 'queue' | 'reject';
+  maxQueueWaitMs?: number;
+  maxQueueDepth?: number;
 }
 
 export interface BudgetRecord {

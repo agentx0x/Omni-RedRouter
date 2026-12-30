@@ -7,10 +7,11 @@ import { ConnectedAccountCard } from './ConnectedAccountCard';
 import { ProviderEmblem } from './ProviderEmblem';
 import { classifyConnection, resolveProviderWebsite, resolveVibrantColor } from './ProviderCard';
 import { ProviderModelsPanel } from './ProviderModelsPanel';
+import { ProviderRateLimitsPanel } from './ProviderRateLimitsPanel';
 
 type ConnectionItem = OverviewData['connections'][number];
 
-export type ProviderDrawerTab = 'accounts' | 'models';
+export type ProviderDrawerTab = 'accounts' | 'models' | 'limits';
 
 export function ProviderAccountDrawer({
   provider,
@@ -82,6 +83,10 @@ export function ProviderAccountDrawer({
   const website = resolveProviderWebsite(provider);
   const modelCount = provider.discoveredModelsCount ?? provider.staticModels.length;
   const modelIssuesCount = provider.modelIssuesCount ?? 0;
+  const queuedOnProvider = useMemo(
+    () => connections.reduce((sum, c) => sum + (c.queuedCount ?? 0), 0),
+    [connections]
+  );
 
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -215,6 +220,26 @@ export function ProviderAccountDrawer({
               </span>
               {activeTab === 'models' && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-red-500" />}
             </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'limits'}
+              onClick={() => onTabChange('limits')}
+              className={`relative pb-2.5 text-xs transition-colors ${
+                activeTab === 'limits' ? 'text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <span>Rate limits</span>
+                {queuedOnProvider > 0 && (
+                  <span className="rounded bg-amber-500/20 px-1 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums">
+                    {queuedOnProvider}q
+                  </span>
+                )}
+              </span>
+              {activeTab === 'limits' && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-red-500" />}
+            </button>
           </div>
         </div>
 
@@ -229,6 +254,12 @@ export function ProviderAccountDrawer({
                 onTabChange('accounts');
                 setShowAddForm(true);
               }}
+            />
+          ) : activeTab === 'limits' ? (
+            <ProviderRateLimitsPanel
+              provider={provider}
+              connections={connections}
+              onRefresh={onRefresh}
             />
           ) : (
             <div className="space-y-4">

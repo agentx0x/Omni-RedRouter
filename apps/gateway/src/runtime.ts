@@ -7,6 +7,7 @@ import {
   OmniEventBus,
   OutboundProxyPool,
   PluginRegistry,
+  RequestPacer,
   ResponseCache,
   RoutePlanner,
   extractProxyListFromCredential,
@@ -62,6 +63,7 @@ export class OmniRuntime {
   public readonly eventBus: OmniEventBus;
   public readonly registry: PluginRegistry;
   public readonly budget: BudgetEngine;
+  public readonly pacer: RequestPacer;
   public readonly breakers: CircuitBreakerMap;
   public readonly planner: RoutePlanner;
   public readonly notifier: AlertNotifier;
@@ -102,6 +104,7 @@ export class OmniRuntime {
     this.eventBus = new OmniEventBus(150);
     this.registry = new PluginRegistry(this.eventBus);
     this.budget = new BudgetEngine();
+    this.pacer = new RequestPacer(this.budget);
     this.breakers = new CircuitBreakerMap();
     this.planner = new RoutePlanner();
     this.notifier = new AlertNotifier({ fetchImpl: opts.fetchImpl });
@@ -429,6 +432,7 @@ export class OmniRuntime {
   }
 
   close(): void {
+    this.pacer.close();
     this.tunnel.close();
     this.updater.stopBackgroundPolling();
     this.registry.close();

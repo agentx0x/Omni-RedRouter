@@ -612,4 +612,94 @@ describe('@omni/gateway E2E', () => {
 
     runtime.close();
   });
+
+  it('persists smooth request rate pacing rules via admin API and paces burst /v1/chat/completions cleanly without 429s', async () => {
+    const dispatchTimes: number[] = [];
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/chat/completions')) {
+        dispatchTimes.push(Date.now());
+        return new Response(
+          JSON.stringify({
+            id: 'chatcmpl_paced',
+            object: 'chat.completion',
+            model: 'gpt-4o-mini',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'paced ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const runtime = new OmniRuntime({ dataDir: ':memory:', watchPlugins: false, fetchImpl: mockFetch });
+    const app = createGatewayApp(runtime, { requireApiKey: false });
+    const cookie = await authCookie(app);
+
+    await app.request('/api/admin/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'openai', label: 'Paced OpenAI', priority: 1, credential: { apiKey: 'sk-test' } }),
+    });
+
+    // Save a smooth pacing rule via /api/admin/budgets (1 req / 0.1s = 100ms spacing, failover_then_queue, 5s max wait)
+    const saveRes = await app.request('/api/admin/budgets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        scopeKind: 'provider_each',
+        scopeId: 'openai',
+        mode: 'hard',
+        drainAt: 0.85,
+        windows: [
+          {
+            id: 'rate-rpm',
+            kind: 'rate',
+            unit: 'requests',
+            limit: 1,
+            periodSeconds: 0.12,
+            pacing: 'smooth',
+            minIntervalMs: 120,
+            overflow: 'failover_then_queue',
+            maxQueueWaitMs: 5000,
+          },
+        ],
+      }),
+    });
+    expect(saveRes.status).toBe(201);
+
+    // Verify enriched budgets surface pacing metadata
+    const listRes = await app.request('/api/admin/budgets', { headers: { Cookie: cookie } });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      budgets: Array<{ windows: Array<{ pacing?: string; overflow?: string; maxQueueWaitMs?: number }> }>;
+      totalQueued: number;
+    };
+    expect(listJson.budgets[0]?.windows[0]?.pacing).toBe('smooth');
+    expect(listJson.budgets[0]?.windows[0]?.overflow).toBe('failover_then_queue');
+    expect(listJson.budgets[0]?.windows[0]?.maxQueueWaitMs).toBe(5000);
+
+    // Fire 3 concurrent chat requests — all 3 should return HTTP 200 (zero 429s) and be spaced >= 90ms apart
+    const fireChat = () =>
+      app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'openai/gpt-4o-mini',
+          stream: false,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      });
+
+    const responses = await Promise.all([fireChat(), fireChat(), fireChat()]);
+    for (const r of responses) {
+      expect(r.status).toBe(200);
+    }
+    expect(dispatchTimes).toHaveLength(3);
+    expect(dispatchTimes[1]! - dispatchTimes[0]!).toBeGreaterThanOrEqual(90);
+    expect(dispatchTimes[2]! - dispatchTimes[1]!).toBeGreaterThanOrEqual(90);
+
+    runtime.close();
+  });
 });

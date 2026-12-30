@@ -69,12 +69,17 @@ const BudgetWindowSchema = z.object({
   kind: z.enum(['rate', 'rolling', 'calendar', 'concurrency']),
   unit: z.enum(['tokens', 'requests', 'usd', 'concurrent']),
   limit: z.number().positive(),
-  periodSeconds: z.number().positive().optional(),
+  periodSeconds: z.number().positive().max(31_536_000).optional(),
   calendarPeriod: z.enum(['day', 'week', 'month']).optional(),
   resetTimeUtc: z
     .string()
     .regex(/^\d{2}:\d{2}$/)
     .optional(),
+  pacing: z.enum(['smooth', 'burst']).optional(),
+  minIntervalMs: z.number().positive().max(3_600_000).optional(),
+  overflow: z.enum(['failover_then_queue', 'queue', 'reject']).optional(),
+  maxQueueWaitMs: z.number().int().min(1000).max(300_000).optional(),
+  maxQueueDepth: z.number().int().min(1).max(500).optional(),
 });
 
 const ScopeKindSchema = z.enum([
@@ -608,6 +613,15 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
             .map((w) => w.projectedExhaustionAt)
             .filter((p): p is number => typeof p === 'number')
             .sort((a, z) => a - z)[0] ?? null;
+          const queuedCount = matching.reduce((s, w) => s + (w.queuedCount ?? 0), 0);
+          const nextSlotCandidates = matching
+            .map((w) => w.nextSlotInMs)
+            .filter((v): v is number => typeof v === 'number' && v > 0);
+          const nextSlotInMs =
+            nextSlotCandidates.length === enabledAccounts.length && nextSlotCandidates.length > 0
+              ? Math.min(...nextSlotCandidates)
+              : undefined;
+          const minIntervalMs = matching.map((w) => w.minIntervalMs).find((v) => typeof v === 'number' && v > 0);
           return {
             scopeKey: `${b.scopeKind}:${b.scopeId}`,
             windowId: win.id,
@@ -623,6 +637,12 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
             isDraining: enabledAccounts.length > 0 && enabledAccounts.every((a) => a.state === 'draining' || a.state === 'capped'),
             isCapped: allCapped,
             projectedExhaustionAt: proj,
+            pacing: win.pacing,
+            overflow: win.overflow,
+            minIntervalMs,
+            maxQueueWaitMs: win.maxQueueWaitMs,
+            queuedCount: queuedCount > 0 ? queuedCount : undefined,
+            nextSlotInMs,
           };
         });
       } else {
@@ -680,6 +700,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       budgets: enriched,
       defaultGuards,
       globalFreeze: runtime.isGlobalFrozen(),
+      totalQueued: runtime.pacer.getTotalQueued(),
     };
   };
 
@@ -915,11 +936,13 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
+      pacer: runtime.pacer,
       breakers: runtime.breakers,
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      signal: c.req.raw.signal,
       onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
       onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
       onSummary,
@@ -1076,11 +1099,13 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
+      pacer: runtime.pacer,
       breakers: runtime.breakers,
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      signal: c.req.raw.signal,
       onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
       onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
       onSummary,
@@ -1228,11 +1253,13 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
+      pacer: runtime.pacer,
       breakers: runtime.breakers,
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      signal: c.req.raw.signal,
       onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
       onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
     });
@@ -1346,27 +1373,35 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       if (auth.apiKeyId) scopeKeys.push(`apikey:${auth.apiKeyId}`);
       scopeKeys.push(`endpoint:${ep.id}`);
 
-      const reservation = runtime.budget.reserve({
-        scopeKeys,
-        estInputTokens: kind === 'embeddings' ? 256 : 0,
-        requestedMaxOutputTokens: 0,
+      const acquired = await runtime.pacer.acquire({
+        targets: [
+          {
+            id: cand.connection.id,
+            scopeKeys,
+            estInputTokens: kind === 'embeddings' ? 256 : 0,
+            requestedMaxOutputTokens: 0,
+          },
+        ],
+        signal: c.req.raw.signal,
       });
-      if (!reservation.granted) {
-        lastStatus = 429;
-        lastErrorClass = 'quota_exhausted';
-        lastErrorMsg = reservation.blockedBy?.reason ?? 'Hard limit reached';
+      if (!acquired.ok) {
+        lastStatus = acquired.reason === 'aborted' ? 499 : 429;
+        lastErrorClass = acquired.reason === 'timeout' || acquired.reason === 'queue_full' ? 'rate_limit' : 'quota_exhausted';
+        lastErrorMsg = acquired.message;
         attempts.push({
           ord: attempts.length + 1,
           connectionId: cand.connection.id,
           providerId: cand.providerId,
           model: cand.model,
           status: 'error',
-          errorClass: 'quota_exhausted',
+          errorClass: lastErrorClass,
           errorMessage: lastErrorMsg,
-          durationMs: 0,
+          durationMs: acquired.waitedMs,
         });
+        if (acquired.reason === 'aborted') break;
         continue;
       }
+      const reservation = acquired.reservation;
 
       const t0 = Date.now();
       const ctx = {
@@ -1881,11 +1916,13 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       continuationMode: ep.continuationMode ?? plan.continuationMode,
       registry: runtime.registry,
       budget: runtime.budget,
+      pacer: runtime.pacer,
       breakers: runtime.breakers,
       planner: runtime.planner,
       eventBus: runtime.eventBus,
       fetchImpl: runtime.fetchImpl,
       resolveFetch: (cand) => runtime.getFetchForConnection(cand.connection),
+      signal: c.req.raw.signal,
       onRateLimitSnapshots: (connId, provId, snaps) => runtime.recordRateLimitSnapshots(connId, provId, snaps),
       onBudgetExhausted: (connId, until, reason) => runtime.markConnectionExhausted(connId, until, reason),
     });
@@ -2742,6 +2779,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         projectedExhaustionAt,
         proxyMasked: proxies.length > 0 ? maskProxyUrl(proxies[0]!) : null,
         proxyPoolCount: proxies.length,
+        queuedCount: runtime.pacer.getQueuedCount(`account:${conn.id}`),
         windows,
         snapshots,
       };
@@ -2765,6 +2803,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         providersCount: runtime.registry.list().length,
         combosCount: runtime.repos.listCombos().length,
         endpointsCount: runtime.repos.listEndpoints().length,
+        queuedTotal: runtime.pacer.getTotalQueued(),
       },
     });
   });

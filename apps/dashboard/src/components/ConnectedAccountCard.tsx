@@ -361,6 +361,14 @@ export function ConnectedAccountCard({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <div className="truncate font-medium text-zinc-100">{connection.label}</div>
+            {(connection.queuedCount ?? 0) > 0 && (
+              <span
+                title={`${connection.queuedCount} request(s) currently waiting in rate-limit pacing queue`}
+                className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 tabular-nums"
+              >
+                {connection.queuedCount} queued
+              </span>
+            )}
             {connection.proxyMasked && (
               <span
                 title={`Outbound proxy: ${connection.proxyMasked}${connection.proxyPoolCount && connection.proxyPoolCount > 1 ? ` (+${connection.proxyPoolCount - 1} in pool)` : ''}`}

@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
 
+export type RatePacingMode = 'smooth' | 'burst';
+export type RateOverflowAction = 'failover_then_queue' | 'queue' | 'reject';
+
 export interface BudgetWindowSpec {
   id: string;
   kind: 'rate' | 'rolling' | 'calendar' | 'concurrency';
@@ -8,6 +11,11 @@ export interface BudgetWindowSpec {
   periodSeconds?: number;
   calendarPeriod?: 'day' | 'week' | 'month';
   resetTimeUtc?: string;
+  pacing?: RatePacingMode;
+  minIntervalMs?: number;
+  overflow?: RateOverflowAction;
+  maxQueueWaitMs?: number;
+  maxQueueDepth?: number;
 }
 
 export interface BudgetWindowStatus {
@@ -25,6 +33,12 @@ export interface BudgetWindowStatus {
   isDraining: boolean;
   isCapped: boolean;
   projectedExhaustionAt?: number | null;
+  pacing?: RatePacingMode;
+  overflow?: RateOverflowAction;
+  minIntervalMs?: number;
+  maxQueueWaitMs?: number;
+  queuedCount?: number;
+  nextSlotInMs?: number;
 }
 
 export interface BudgetAccountBreakdownItem {
@@ -77,6 +91,7 @@ export interface BudgetsResponse {
   budgets: EnrichedBudgetItem[];
   defaultGuards: DefaultGuardItem[];
   globalFreeze: boolean;
+  totalQueued?: number;
 }
 
 export interface OverviewData {
@@ -107,6 +122,7 @@ export interface OverviewData {
     projectedExhaustionAt?: number | null;
     proxyMasked?: string | null;
     proxyPoolCount?: number;
+    queuedCount?: number;
     windows: Array<{
       windowId: string;
       kind: string;
@@ -123,6 +139,12 @@ export interface OverviewData {
       manualOffset?: boolean;
       exhaustedReason?: string;
       projectedExhaustionAt?: number | null;
+      pacing?: RatePacingMode;
+      overflow?: RateOverflowAction;
+      minIntervalMs?: number;
+      maxQueueWaitMs?: number;
+      queuedCount?: number;
+      nextSlotInMs?: number;
     }>;
     snapshots?: Array<{
       windowKey: string;
@@ -170,6 +192,7 @@ export interface OverviewData {
     providersCount: number;
     combosCount: number;
     endpointsCount: number;
+    queuedTotal?: number;
   };
 }
 

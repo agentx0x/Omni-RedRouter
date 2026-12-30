@@ -7,6 +7,17 @@ export type LiveEvent =
       requestedModel: string;
     }
   | {
+      type: 'request.queued';
+      requestId: string;
+      ts: number;
+      connectionId: string;
+      providerId: string;
+      model: string;
+      waitMs: number;
+      queueDepth: number;
+      reason: string;
+    }
+  | {
       type: 'request.failover';
       requestId: string;
       ts: number;
