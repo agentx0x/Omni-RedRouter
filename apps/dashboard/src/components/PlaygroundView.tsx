@@ -19,6 +19,7 @@ import {
 import { toast } from 'sonner';
 import { apiFetch, formatCompact, type OverviewData, type ProviderItem } from '../lib/api';
 import { MultimodalStudioPanel } from './MultimodalStudioPanel';
+import { getProviderMergedModels } from './ModelCombobox';
 import { ProviderEmblem } from './ProviderEmblem';
 import type { EndpointItem } from './EndpointsView';
 import type { PlaygroundHandoff, TranslatorHandoff, WireFormat } from './TranslatorWorkbench';
@@ -320,7 +321,7 @@ export function PlaygroundView({
     if (combos[0]) return { mode: 'combos' as TargetMode, model: `combo/${combos[0].name}` };
     const firstConnected = sortedProviders.find((p) => (connectedCountByProvider.get(p.manifest.id) ?? 0) > 0);
     if (firstConnected) {
-      const m = firstConnected.staticModels[0]?.id ?? 'gpt-4.1';
+      const m = getProviderMergedModels(firstConnected)[0]?.id ?? 'gpt-4.1';
       const clean = m.startsWith(`${firstConnected.manifest.id}/`) ? m : `${firstConnected.manifest.id}/${m}`;
       return { mode: 'providers' as TargetMode, model: clean };
     }
@@ -788,7 +789,7 @@ export function PlaygroundView({
                   if (m.id === 'auto') setModel('auto');
                   else if (m.id === 'combos' && combos[0]) setModel(`combo/${combos[0].name}`);
                   else if (m.id === 'providers' && activeProvider) {
-                    const first = activeProvider.staticModels[0]?.id ?? '';
+                    const first = getProviderMergedModels(activeProvider)[0]?.id ?? '';
                     if (first) {
                       setModel(first.startsWith(`${activeProvider.manifest.id}/`) ? first : `${activeProvider.manifest.id}/${first}`);
                     }
@@ -855,7 +856,7 @@ export function PlaygroundView({
                     const pid = e.target.value;
                     setSelectedProviderId(pid);
                     const found = providers.find((p) => p.manifest.id === pid);
-                    const first = found?.staticModels[0]?.id ?? '';
+                    const first = getProviderMergedModels(found)[0]?.id ?? '';
                     if (first) {
                       setModel(first.startsWith(`${pid}/`) ? first : `${pid}/${first}`);
                     } else {
@@ -875,15 +876,11 @@ export function PlaygroundView({
                 </select>
               </div>
 
-              {activeProvider && activeProvider.staticModels.length > 0 && (
+              {activeProvider && getProviderMergedModels(activeProvider).length > 0 && (
                 <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto">
-                  {activeProvider.staticModels.map((m) => {
-                    const fullId = m.id.startsWith(`${activeProvider.manifest.id}/`)
-                      ? m.id
-                      : `${activeProvider.manifest.id}/${m.id}`;
-                    const shortLabel = m.id.startsWith(`${activeProvider.manifest.id}/`)
-                      ? m.id.slice(activeProvider.manifest.id.length + 1)
-                      : m.id;
+                  {getProviderMergedModels(activeProvider).map((m) => {
+                    const fullId = `${activeProvider.manifest.id}/${m.id}`;
+                    const shortLabel = m.id;
                     const active = model === fullId;
                     return (
                       <button

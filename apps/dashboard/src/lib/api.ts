@@ -199,6 +199,7 @@ export interface ProviderItem {
   };
   source: string;
   staticModels: Array<{ id: string; name?: string; free?: boolean }>;
+  discoveredModels?: Array<{ id: string; name?: string }>;
   discoveredModelsCount?: number;
   modelIssuesCount?: number;
   accountsCount: number;

@@ -9,7 +9,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiFetch } from '../lib/api';
+import { apiFetch, type OverviewData, type ProviderItem } from '../lib/api';
+import { getProviderMergedModels, ModelCombobox, type ComboboxOption } from './ModelCombobox';
 
 export interface EndpointSurfaces {
   openai: boolean;
@@ -90,15 +91,21 @@ export function EndpointsView({
   endpoints,
   keys,
   combos,
+  providers,
+  connections,
   onRefresh,
 }: {
   endpoints: EndpointItem[];
   keys: ApiKeyItem[];
   combos: Array<{ id: string; name: string }>;
+  providers: ProviderItem[];
+  connections: OverviewData['connections'];
   onRefresh: () => void;
 }) {
   const [slug, setSlug] = useState('coding');
-  const [defaultModel, setDefaultModel] = useState('combo/coding-max');
+  const [defaultModel, setDefaultModel] = useState(() =>
+    combos[0] ? `combo/${combos[0].name}` : ''
+  );
   const [surfaces, setSurfaces] = useState<EndpointSurfaces>({
     openai: true,
     anthropic: true,
@@ -256,6 +263,46 @@ export function EndpointsView({
     return m;
   }, [endpoints]);
 
+  const modelOptions = useMemo<ComboboxOption[]>(() => {
+    const opts: ComboboxOption[] = [];
+    for (const c of combos) {
+      opts.push({
+        value: `combo/${c.name}`,
+        label: 'Failover combo',
+        group: 'Saved Combos',
+        badge: 'combo',
+      });
+    }
+    const connectedProviderIds = new Set(
+      connections.filter((c) => c.enabled).map((c) => c.providerId)
+    );
+    const connectedProviders = providers.filter((p) => connectedProviderIds.has(p.manifest.id));
+    const otherProviders = providers.filter((p) => !connectedProviderIds.has(p.manifest.id));
+
+    for (const p of connectedProviders) {
+      const merged = getProviderMergedModels(p);
+      for (const m of merged) {
+        opts.push({
+          value: `${p.manifest.id}/${m.id}`,
+          label: m.name ? `${p.manifest.name} · ${m.name}` : p.manifest.name,
+          group: 'Connected Providers',
+          badge: m.discovered ? 'live' : undefined,
+        });
+      }
+    }
+    for (const p of otherProviders) {
+      const merged = getProviderMergedModels(p);
+      for (const m of merged) {
+        opts.push({
+          value: `${p.manifest.id}/${m.id}`,
+          label: m.name ? `${p.manifest.name} · ${m.name}` : p.manifest.name,
+          group: 'Other Built-in Models',
+        });
+      }
+    }
+    return opts;
+  }, [combos, providers, connections]);
+
   const previewCleanSlug = slug.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-') || 'coding';
   const previewBase = previewCleanSlug === 'default' ? origin : `${origin}/e/${previewCleanSlug}`;
 
@@ -358,19 +405,15 @@ export function EndpointsView({
               <label htmlFor="ep-model" className="block text-xs font-medium text-zinc-400">
                 Default model or combo
               </label>
-              <input
+              <ModelCombobox
                 id="ep-model"
-                list="omni-endpoint-combos"
                 value={defaultModel}
-                onChange={(e) => setDefaultModel(e.target.value)}
-                placeholder="combo/coding-max"
-                className="mt-1.5 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-red-500/60"
+                onChange={setDefaultModel}
+                options={modelOptions}
+                placeholder="Select a combo or provider/model"
+                clearable
+                className="mt-1.5"
               />
-              <datalist id="omni-endpoint-combos">
-                {combos.map((c) => (
-                  <option key={c.id} value={`combo/${c.name}`} />
-                ))}
-              </datalist>
             </div>
           </div>
 

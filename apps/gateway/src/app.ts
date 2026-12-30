@@ -2941,11 +2941,11 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
     const conns = runtime.repos.listConnections();
     const discoveredRows = runtime.repos.listProviderModels();
     const healthRows = runtime.repos.listConnectionModelHealth();
-    const discoveredByProvider = new Map<string, Set<string>>();
+    const discoveredByProvider = new Map<string, Map<string, { id: string; name?: string }>>();
     for (const pm of discoveredRows) {
-      const set = discoveredByProvider.get(pm.providerId) ?? new Set<string>();
-      set.add(pm.modelId);
-      discoveredByProvider.set(pm.providerId, set);
+      const map = discoveredByProvider.get(pm.providerId) ?? new Map<string, { id: string; name?: string }>();
+      map.set(pm.modelId, { id: pm.modelId, name: pm.displayName || undefined });
+      discoveredByProvider.set(pm.providerId, map);
     }
     const activeConnIds = new Set(conns.filter((x) => x.enabled).map((x) => x.id));
     const issueModelsByProvider = new Map<string, Set<string>>();
@@ -2959,12 +2959,15 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
     }
     const list = runtime.registry.list().map((entry) => {
       const pid = entry.module.manifest.id;
+      const discoveredMap = discoveredByProvider.get(pid);
       const mergedIds = new Set<string>(entry.module.staticModels.map((m) => m.id));
-      for (const mid of discoveredByProvider.get(pid) ?? []) mergedIds.add(mid);
+      for (const mid of discoveredMap?.keys() ?? []) mergedIds.add(mid);
+      const discoveredModels = discoveredMap ? Array.from(discoveredMap.values()) : [];
       return {
         manifest: entry.module.manifest,
         source: entry.module.source ?? 'builtin',
         staticModels: entry.module.staticModels,
+        discoveredModels,
         discoveredModelsCount: mergedIds.size,
         modelIssuesCount: issueModelsByProvider.get(pid)?.size ?? 0,
         loadedAt: entry.loadedAt,
@@ -3513,8 +3516,30 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
   // --- Combos & Dry-Run ---
   app.get('/api/admin/combos', (c) => c.json({ combos: runtime.repos.listCombos() }));
   app.post('/api/admin/combos', async (c) => {
-    const body = (await c.req.json()) as Parameters<typeof runtime.repos.upsertCombo>[0];
-    return c.json({ combo: runtime.repos.upsertCombo(body) }, 201);
+    const schema = z.object({
+      id: z.string().optional(),
+      name: z.string().trim().min(1, 'Combo name is required'),
+      description: z.string().optional(),
+      strategy: z.string().optional(),
+      stickySession: z.boolean().optional(),
+      continuationMode: z.enum(['off', 'text-only', 'full']).optional(),
+      steps: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            target: z.string().trim().min(1),
+            strategy: z.string().optional(),
+            failoverOn: z.array(z.string()).optional(),
+          })
+        )
+        .min(1, 'At least one fallback tier is required'),
+      enabled: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid combo payload' }, 400);
+    }
+    return c.json({ combo: runtime.repos.upsertCombo(parsed.data) }, 201);
   });
   app.delete('/api/admin/combos/:id', (c) => c.json({ ok: runtime.repos.deleteCombo(c.req.param('id')) }));
 

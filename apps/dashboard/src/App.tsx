@@ -50,6 +50,7 @@ import { SettingsView } from './components/SettingsView';
 import { ProviderCard, classifyConnection } from './components/ProviderCard';
 import { ProviderAccountDrawer, type ProviderDrawerTab } from './components/ProviderAccountDrawer';
 import { EndpointsView, type ApiKeyItem, type EndpointItem } from './components/EndpointsView';
+import { getProviderMergedModels, ModelCombobox, type ComboboxOption } from './components/ModelCombobox';
 import { BudgetsView } from './components/BudgetsView';
 import { ThemeToggle, useTheme } from './components/ThemeToggle';
 import { UpdateBeacon } from './components/UpdateBeacon';
@@ -640,7 +641,10 @@ export default function App() {
               combos={combosQ.data?.combos ?? []}
               providers={providersQ.data?.providers ?? []}
               connections={ov?.connections ?? []}
-              onRefresh={() => void qc.invalidateQueries({ queryKey: ['combos'] })}
+              onRefresh={() => {
+                void qc.invalidateQueries({ queryKey: ['combos'] });
+                void qc.invalidateQueries({ queryKey: ['overview'] });
+              }}
             />
           )}
 
@@ -649,6 +653,8 @@ export default function App() {
               endpoints={endpointsQ.data?.endpoints ?? []}
               keys={keysQ.data?.keys ?? []}
               combos={combosQ.data?.combos ?? []}
+              providers={providersQ.data?.providers ?? []}
+              connections={ov?.connections ?? []}
               onRefresh={() => {
                 void qc.invalidateQueries({ queryKey: ['endpoints'] });
                 void qc.invalidateQueries({ queryKey: ['keys'] });
@@ -1334,7 +1340,47 @@ function CombosView({
   const [showRawDry, setShowRawDry] = useState(false);
 
   const selectedProviderObj = providers.find((p) => p.manifest.id === pickProvider);
-  const quickModels = selectedProviderObj?.staticModels ?? [];
+  const quickModels = useMemo(() => getProviderMergedModels(selectedProviderObj), [selectedProviderObj]);
+  const tierModelOptions = useMemo<ComboboxOption[]>(
+    () =>
+      quickModels.map((m) => ({
+        value: m.id,
+        label: m.name,
+        group: selectedProviderObj
+          ? `${selectedProviderObj.manifest.name} Models (${quickModels.length})`
+          : 'Available Models',
+        badge: m.discovered ? 'live' : undefined,
+      })),
+    [quickModels, selectedProviderObj]
+  );
+  const sortedProviders = useMemo(() => {
+    const connectedIds = new Set(connections.filter((c) => c.enabled).map((c) => c.providerId));
+    return [...providers].sort((a, b) => {
+      const ac = connectedIds.has(a.manifest.id) ? 1 : 0;
+      const bc = connectedIds.has(b.manifest.id) ? 1 : 0;
+      if (ac !== bc) return bc - ac;
+      return a.manifest.name.localeCompare(b.manifest.name);
+    });
+  }, [providers, connections]);
+  const dryRunOptions = useMemo<ComboboxOption[]>(() => {
+    const opts: ComboboxOption[] = combos.map((c) => ({
+      value: `combo/${c.name}`,
+      label: `${c.steps.length} tier${c.steps.length === 1 ? '' : 's'}`,
+      group: 'Saved Combos',
+      badge: 'combo',
+    }));
+    for (const p of sortedProviders) {
+      if (p.accountsCount <= 0) continue;
+      for (const m of getProviderMergedModels(p)) {
+        opts.push({
+          value: `${p.manifest.id}/${m.id}`,
+          label: m.name ? `${p.manifest.name} · ${m.name}` : p.manifest.name,
+          group: 'Connected Models',
+        });
+      }
+    }
+    return opts;
+  }, [combos, sortedProviders]);
 
   const moveStep = (idx: number, dir: -1 | 1) => {
     const next = [...steps];
@@ -1403,29 +1449,34 @@ function CombosView({
                   const id = e.target.value;
                   setPickProvider(id);
                   const found = providers.find((p) => p.manifest.id === id);
-                  const first = found?.staticModels[0]?.id ?? '';
-                  setPickModel(first.startsWith(`${id}/`) ? first.slice(id.length + 1) : first);
+                  const merged = getProviderMergedModels(found);
+                  setPickModel(merged[0]?.id ?? '');
                 }}
                 className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs outline-none"
               >
-                {providers.map((p) => (
-                  <option key={p.manifest.id} value={p.manifest.id}>
-                    {p.manifest.name}
-                  </option>
-                ))}
+                {sortedProviders.map((p) => {
+                  const count = getProviderMergedModels(p).length;
+                  return (
+                    <option key={p.manifest.id} value={p.manifest.id}>
+                      {p.manifest.name}
+                      {count > 0 ? ` (${count})` : ''}
+                    </option>
+                  );
+                })}
               </select>
-              <input
-                list="omni-model-suggestions"
+              <ModelCombobox
                 value={pickModel}
-                onChange={(e) => setPickModel(e.target.value)}
-                placeholder="model id (e.g. glm-5)"
-                className="min-w-[160px] flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs outline-none"
+                onChange={setPickModel}
+                options={tierModelOptions}
+                placeholder={
+                  quickModels.length > 0
+                    ? `Pick from ${quickModels.length} models or type ID`
+                    : 'No models yet — fetch models or type ID'
+                }
+                emptyMessage="No matching models — type any custom model ID"
+                className="min-w-[200px] flex-1"
+                inputClassName="bg-zinc-900 py-1.5"
               />
-              <datalist id="omni-model-suggestions">
-                {quickModels.map((m) => (
-                  <option key={m.id} value={m.id.startsWith(`${pickProvider}/`) ? m.id.slice(pickProvider.length + 1) : m.id} />
-                ))}
-              </datalist>
               <button
                 type="button"
                 onClick={() => {
@@ -1485,12 +1536,25 @@ function CombosView({
 
           <button
             onClick={async () => {
-              await apiFetch('/api/admin/combos', {
-                method: 'POST',
-                body: JSON.stringify({ name, strategy, continuationMode: 'full', steps }),
-              });
-              toast.success(`Saved combo/${name}`);
-              onRefresh();
+              const cleanName = name.trim();
+              if (!cleanName) {
+                toast.error('Enter a combo name');
+                return;
+              }
+              if (steps.length === 0) {
+                toast.error('Add at least one backup tier before saving');
+                return;
+              }
+              try {
+                await apiFetch('/api/admin/combos', {
+                  method: 'POST',
+                  body: JSON.stringify({ name: cleanName, strategy, continuationMode: 'full', steps }),
+                });
+                toast.success(`Saved combo/${cleanName}`);
+                onRefresh();
+              } catch (e) {
+                toast.error(e instanceof Error ? e.message : 'Failed to save combo');
+              }
             }}
             className="omni-press rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-500"
           >
@@ -1541,10 +1605,12 @@ function CombosView({
             </p>
           </div>
           <div className="flex gap-2">
-            <input
+            <ModelCombobox
               value={dryModel}
-              onChange={(e) => setDryModel(e.target.value)}
-              className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs outline-none"
+              onChange={setDryModel}
+              options={dryRunOptions}
+              placeholder="combo/coding-max or provider/model"
+              className="flex-1"
             />
             <button
               onClick={async () => {
