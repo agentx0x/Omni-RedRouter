@@ -20,7 +20,80 @@ describe('@omni/providers-builtin', () => {
     expect(reg.get('tokenlab')?.manifest.id).toBe('amd-tokenlab');
     expect(reg.get('amd')?.manifest.id).toBe('amd-tokenlab');
     expect(reg.get('amd-tokenlab')?.manifest.website).toBe('https://notebooks.amd.com/tokenlab');
+    expect(reg.get('adaption')?.manifest.id).toBe('adaption');
+    expect(reg.get('adaptionlabs')?.manifest.id).toBe('adaption');
+    expect(reg.get('adaption-labs')?.manifest.id).toBe('adaption');
+    expect(reg.get('adaption')?.manifest.website).toBe('https://adaptionlabs.ai');
     expect(reg.get('selfhosted-openai')?.manifest.id).toBe('selfhosted-openai');
+  });
+
+  it('configures Adaption Labs with OpenAI-compatible discovery, health check, and chat', async () => {
+    const reg = new PluginRegistry();
+    registerBuiltinProviders(reg);
+
+    const mod = reg.get('adaption')!;
+    expect(mod.manifest.authFields).toEqual([
+      { name: 'apiKey', label: 'Adaption API Key', type: 'secret', required: true, placeholder: 'pt_live_...' },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.prod.adaptionlabs.ai/api/v1' },
+    ]);
+    expect(mod.staticModels?.map((m) => m.id)).toContain('glm-5.2');
+    expect(mod.staticModels?.map((m) => m.id)).toContain('deepseek-v4-flash');
+    expect(mod.staticModels?.map((m) => m.id)).toContain('qwen3.8-27b');
+
+    const calls: Array<{ url: string; auth: string | null }> = [];
+    const mockFetch: typeof globalThis.fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      calls.push({ url, auth: headers.get('authorization') });
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'glm-5.2', context_length: 786432 }, { id: 'qwen3.8-27b' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: 'chatcmpl-adaption-1',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof globalThis.fetch;
+
+    const ctx = {
+      connectionId: 'c-adaption',
+      providerId: 'adaption',
+      credential: { apiKey: 'pt_live_test123' },
+      settings: {},
+      fetch: mockFetch,
+    };
+
+    const models = await mod.fetchModels!(ctx);
+    expect(models.map((m) => m.id)).toEqual(['glm-5.2', 'qwen3.8-27b']);
+
+    const health = await mod.healthCheck!(ctx);
+    expect(health.ok).toBe(true);
+    expect(health.modelsCount).toBe(2);
+
+    const events = [];
+    for await (const ev of mod.chat(
+      {
+        model: 'glm-5.2',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+        stream: false,
+        metadata: { requestId: 'req-adaption-1' },
+      },
+      ctx
+    )) {
+      events.push(ev);
+    }
+    expect(events.some((e) => e.type === 'text.delta' && e.text === 'pong')).toBe(true);
+    expect(calls[0]).toEqual({ url: 'https://api.prod.adaptionlabs.ai/api/v1/models', auth: 'Bearer pt_live_test123' });
+    expect(calls[2]).toEqual({
+      url: 'https://api.prod.adaptionlabs.ai/api/v1/chat/completions',
+      auth: 'Bearer pt_live_test123',
+    });
   });
 
   it('supports fetchQuota for OpenRouter, DeepSeek, Kimi/Moonshot, and SiliconFlow', async () => {

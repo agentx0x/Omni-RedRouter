@@ -93,6 +93,43 @@ const geminiProvider = defineProvider({
   }),
 });
 
+const adaptionProvider = defineProvider({
+  manifest: {
+    id: 'adaption',
+    name: 'Adaption Labs',
+    aliases: ['adaptionlabs', 'adaption-labs'],
+    version: '1.0.0',
+    description:
+      'OpenAI-compatible adaptive inference for frontier open-weight models (GLM, DeepSeek, Qwen, Gemma, SEA-LION).',
+    tier: 'cloud',
+    category: 'apikey',
+    color: '#0EA5E9',
+    website: 'https://adaptionlabs.ai',
+    signupUrl: 'https://adaptionlabs.ai',
+    capabilities: ['chat', 'stream', 'tools', 'vision', 'reasoning', 'json_schema'],
+    authModes: ['apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'Adaption API Key', type: 'secret', required: true, placeholder: 'pt_live_...' },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://api.prod.adaptionlabs.ai/api/v1' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    { id: 'glm-5.2', name: 'GLM-5.2', family: 'glm-5', contextWindow: 786_432 },
+    { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', family: 'glm-5', contextWindow: 1_048_576 },
+    { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', family: 'deepseek', contextWindow: 1_048_576 },
+    { id: 'qwen3.8-27b', name: 'Qwen 3.8 27B', family: 'qwen', contextWindow: 262_144 },
+    { id: 'gemma-4-26b-a4b-it', name: 'Gemma 4 26B A4B IT', family: 'gemma', contextWindow: 262_144 },
+    { id: 'gemma-4-31b-it', name: 'Gemma 4 31B IT', family: 'gemma', contextWindow: 262_144 },
+    { id: 'nemotron-SEA-LION-v4.8-120b-a12b', name: 'Nemotron SEA-LION v4.8 120B', family: 'nemotron', contextWindow: 262_144 },
+    { id: 'qwen-SEA-LION-v5-397b-a17b-plus', name: 'Qwen SEA-LION v5 397B Plus', family: 'qwen', contextWindow: 262_144 },
+    { id: 'qwen3.5-397b', name: 'Qwen 3.5 397B', family: 'qwen', contextWindow: 131_072 },
+  ],
+  ...openAICompatible({
+    baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://api.prod.adaptionlabs.ai/api/v1'),
+  }),
+});
+
 const glmProvider = defineProvider({
   manifest: {
     id: 'glm',
@@ -521,6 +558,7 @@ export function getBuiltinProviders(): ProviderModule[] {
     openaiProvider,
     anthropicProvider,
     geminiProvider,
+    adaptionProvider,
     glmProvider,
     minimaxProvider,
     kimiProvider,
