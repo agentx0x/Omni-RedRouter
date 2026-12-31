@@ -245,8 +245,14 @@ export function openAICompatible(opts: OpenAICompatibleOptions) {
         yield { type: 'start', id: String(json.id ?? req.metadata.requestId), model: String(json.model ?? req.model) };
         const choice = (json.choices as Array<Record<string, unknown>> | undefined)?.[0];
         const msg = (choice?.message ?? {}) as Record<string, unknown>;
-        if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0) {
-          yield { type: 'reasoning.delta', index: 0, text: msg.reasoning_content };
+        const reasoningText =
+          typeof msg.reasoning_content === 'string' && msg.reasoning_content.length > 0
+            ? msg.reasoning_content
+            : typeof msg.reasoning === 'string' && msg.reasoning.length > 0
+              ? msg.reasoning
+              : '';
+        if (reasoningText) {
+          yield { type: 'reasoning.delta', index: 0, text: reasoningText };
         }
         if (typeof msg.content === 'string' && msg.content.length > 0) {
           yield { type: 'text.delta', index: 0, text: msg.content };
@@ -336,8 +342,14 @@ export function openAICompatible(opts: OpenAICompatibleOptions) {
 
             const choice = (parsed.choices as Array<Record<string, unknown>> | undefined)?.[0];
             const delta = (choice?.delta ?? {}) as Record<string, unknown>;
-            if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-              yield { type: 'reasoning.delta', index: 0, text: delta.reasoning_content };
+            const reasoningDelta =
+              typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0
+                ? delta.reasoning_content
+                : typeof delta.reasoning === 'string' && delta.reasoning.length > 0
+                  ? delta.reasoning
+                  : '';
+            if (reasoningDelta) {
+              yield { type: 'reasoning.delta', index: 0, text: reasoningDelta };
             }
             if (typeof delta.content === 'string' && delta.content.length > 0) {
               yield { type: 'text.delta', index: 0, text: delta.content };

@@ -130,6 +130,164 @@ const adaptionProvider = defineProvider({
   }),
 });
 
+const vllmSrBase = openAICompatible({
+  baseUrl: (ctx) => String(ctx.credential.baseUrl || 'https://app.vllm-sr.ai/v1'),
+  headers: (_ctx, req): Record<string, string> =>
+    req.metadata.sessionId ? { 'X-Session-Id': req.metadata.sessionId } : {},
+});
+
+const vllmSrProvider = defineProvider({
+  manifest: {
+    id: 'vllm-sr',
+    name: 'vLLM-SR (System Duo)',
+    aliases: ['vllmsr', 'system-duo', 'systemduo', 'duo'],
+    version: '1.0.0',
+    description:
+      'Free OpenAI-compatible semantic routing gateway (System Duo) with automatic model & reasoning effort selection via vllm-sr/auto.',
+    tier: 'free',
+    category: 'freeTier',
+    color: '#00C2DE',
+    website: 'https://app.vllm-sr.ai',
+    signupUrl: 'https://app.vllm-sr.ai/keys',
+    capabilities: ['chat', 'stream', 'tools', 'vision', 'reasoning', 'json_schema'],
+    authModes: ['apiKey'],
+    authFields: [
+      { name: 'apiKey', label: 'System Duo API Key', type: 'secret', required: true, placeholder: 'sk-vsr-...' },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://app.vllm-sr.ai/v1' },
+    ],
+  },
+  source: 'builtin',
+  staticModels: [
+    {
+      id: 'vllm-sr/auto',
+      name: 'vLLM-SR Auto (System Two)',
+      family: 'vllm-sr',
+      contextWindow: 1_000_000,
+      free: true,
+      pricing: { inputPerM: 0, outputPerM: 0 },
+    },
+    {
+      id: 'vllm-sr/norn-1',
+      name: 'vLLM-SR Norn-1',
+      family: 'vllm-sr',
+      contextWindow: 1_000_000,
+      free: true,
+      pricing: { inputPerM: 0, outputPerM: 0 },
+    },
+    {
+      id: 'mobi',
+      name: 'Mobi (System Two)',
+      family: 'vllm-sr',
+      contextWindow: 1_000_000,
+      free: true,
+      pricing: { inputPerM: 0, outputPerM: 0 },
+    },
+  ],
+  ...vllmSrBase,
+  async fetchModels(ctx: CallContext) {
+    const base = String(ctx.credential.baseUrl || 'https://app.vllm-sr.ai/v1').replace(/\/+$/, '');
+    const apiKey = String(ctx.credential.apiKey ?? ctx.credential.accessToken ?? '');
+    const headers: Record<string, string> = {};
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const res = await ctx.fetch(`${base}/models`, { method: 'GET', headers, signal: ctx.signal });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => ({}))) as {
+      data?: Array<{ id: string; context_length?: number; system?: string }>;
+    };
+    const all = Array.isArray(json.data) ? json.data : [];
+    const systemTwo = all.filter((m) => m.system === 'two');
+    const selected = systemTwo.length > 0 ? systemTwo : all;
+    return selected.map((m) => ({
+      id: m.id,
+      name: m.id,
+      family: 'vllm-sr',
+      contextWindow: m.context_length ?? 1_000_000,
+      free: true,
+    }));
+  },
+  async healthCheck(ctx: CallContext) {
+    const t0 = Date.now();
+    const base = String(ctx.credential.baseUrl || 'https://app.vllm-sr.ai/v1').replace(/\/+$/, '');
+    const origin = base.replace(/\/v1$/i, '');
+    const apiKey = String(ctx.credential.apiKey ?? ctx.credential.accessToken ?? '').trim();
+    if (!apiKey) {
+      return { ok: false, latencyMs: 0, message: 'Missing System Duo API key' };
+    }
+    const selfPath = apiKey.startsWith('sk-pt-') ? '/pt/api/keys/self' : '/api/keys/self';
+    try {
+      const res = await ctx.fetch(`${origin}${selfPath}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: ctx.signal,
+      });
+      const latencyMs = Date.now() - t0;
+      if (res.status === 404) {
+        return await vllmSrBase.healthCheck(ctx);
+      }
+      if (!res.ok) {
+        return { ok: false, latencyMs, message: `HTTP ${res.status}` };
+      }
+      const models = await vllmSrProvider.fetchModels!(ctx).catch(() => []);
+      return { ok: true, latencyMs, modelsCount: models.length || undefined };
+    } catch (e) {
+      return { ok: false, latencyMs: Date.now() - t0, message: e instanceof Error ? e.message : String(e) };
+    }
+  },
+  async fetchQuota(ctx: CallContext): Promise<ProviderQuotaSnapshot[]> {
+    const apiKey = String(ctx.credential.apiKey ?? ctx.credential.accessToken ?? '').trim();
+    if (!apiKey) return [];
+    const origin = String(ctx.credential.baseUrl || 'https://app.vllm-sr.ai/v1')
+      .replace(/\/+$/, '')
+      .replace(/\/v1$/i, '');
+    const usagePath = apiKey.startsWith('sk-pt-') ? '/pt/api/keys/self/usage' : '/api/keys/self/usage/s2';
+    const res = await ctx.fetch(`${origin}${usagePath}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: ctx.signal,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => ({}))) as {
+      quota?: {
+        tokens_today?: number;
+        tokens_per_day?: number;
+        requests_today?: number;
+        requests_per_day?: number;
+        resets_at?: string;
+      };
+    };
+    const q = json.quota;
+    if (!q) return [];
+    const parsedReset = q.resets_at ? Date.parse(q.resets_at) : NaN;
+    const resetAt = Number.isFinite(parsedReset) ? parsedReset : null;
+    const snaps: ProviderQuotaSnapshot[] = [];
+    const tokLimit = Number(q.tokens_per_day);
+    const tokUsed = Number(q.tokens_today ?? 0);
+    if (Number.isFinite(tokLimit) && tokLimit > 0) {
+      snaps.push({
+        windowKey: 'vllm-sr-daily-tokens',
+        used: Number.isFinite(tokUsed) ? Math.max(0, tokUsed) : 0,
+        limitVal: tokLimit,
+        unit: 'tokens',
+        resetAt,
+        inferred: false,
+      });
+    }
+    const reqLimit = Number(q.requests_per_day);
+    const reqUsed = Number(q.requests_today ?? 0);
+    if (Number.isFinite(reqLimit) && reqLimit > 0) {
+      snaps.push({
+        windowKey: 'vllm-sr-daily-requests',
+        used: Number.isFinite(reqUsed) ? Math.max(0, reqUsed) : 0,
+        limitVal: reqLimit,
+        unit: 'requests',
+        resetAt,
+        inferred: false,
+      });
+    }
+    return snaps;
+  },
+});
+
 const glmProvider = defineProvider({
   manifest: {
     id: 'glm',
@@ -559,6 +717,7 @@ export function getBuiltinProviders(): ProviderModule[] {
     anthropicProvider,
     geminiProvider,
     adaptionProvider,
+    vllmSrProvider,
     glmProvider,
     minimaxProvider,
     kimiProvider,

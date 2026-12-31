@@ -24,6 +24,11 @@ describe('@omni/providers-builtin', () => {
     expect(reg.get('adaptionlabs')?.manifest.id).toBe('adaption');
     expect(reg.get('adaption-labs')?.manifest.id).toBe('adaption');
     expect(reg.get('adaption')?.manifest.website).toBe('https://adaptionlabs.ai');
+    expect(reg.get('vllm-sr')?.manifest.id).toBe('vllm-sr');
+    expect(reg.get('vllmsr')?.manifest.id).toBe('vllm-sr');
+    expect(reg.get('system-duo')?.manifest.id).toBe('vllm-sr');
+    expect(reg.get('duo')?.manifest.id).toBe('vllm-sr');
+    expect(reg.get('vllm-sr')?.manifest.signupUrl).toBe('https://app.vllm-sr.ai/keys');
     expect(reg.get('selfhosted-openai')?.manifest.id).toBe('selfhosted-openai');
   });
 
@@ -93,6 +98,127 @@ describe('@omni/providers-builtin', () => {
     expect(calls[2]).toEqual({
       url: 'https://api.prod.adaptionlabs.ai/api/v1/chat/completions',
       auth: 'Bearer pt_live_test123',
+    });
+  });
+
+  it('configures vLLM-SR (System Duo) with chat model filtering, key health check, reasoning stream, session header, and quota sync', async () => {
+    const reg = new PluginRegistry();
+    registerBuiltinProviders(reg);
+
+    const mod = reg.get('vllm-sr')!;
+    expect(mod.manifest.authFields).toEqual([
+      { name: 'apiKey', label: 'System Duo API Key', type: 'secret', required: true, placeholder: 'sk-vsr-...' },
+      { name: 'baseUrl', label: 'Base URL', type: 'url', default: 'https://app.vllm-sr.ai/v1' },
+    ]);
+    expect(mod.staticModels?.map((m) => m.id)).toEqual(['vllm-sr/auto', 'vllm-sr/norn-1', 'mobi']);
+
+    const calls: Array<{ url: string; auth: string | null; sessionId: string | null }> = [];
+    const mockFetch: typeof globalThis.fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      calls.push({ url, auth: headers.get('authorization'), sessionId: headers.get('x-session-id') });
+      if (url.endsWith('/v1/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'vllm-sr/mobius-1', object: 'model', owned_by: 'vllm-sr' },
+              { id: 'vllm-sr/d3-ultra', alias_of: 'vllm-sr/mobius-1', object: 'model', owned_by: 'vllm-sr' },
+              { id: 'vllm-sr/auto', object: 'model', owned_by: 'vllm-sr', system: 'two' },
+              { id: 'mobi', object: 'model', owned_by: 'vllm-sr', system: 'two' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/api/keys/self')) {
+        if (headers.get('authorization') === 'Bearer sk-vsr-bad') {
+          return new Response('', { status: 401 });
+        }
+        return new Response(JSON.stringify({ key_id: 'k1', status: 'active' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/keys/self/usage/s2')) {
+        return new Response(
+          JSON.stringify({
+            quota: {
+              tokens_today: 12500,
+              tokens_per_day: 10_000_000_000,
+              requests_today: 42,
+              requests_per_day: 2_000_000,
+              resets_at: '2027-01-01T00:00:00Z',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      const sse = [
+        `data: ${JSON.stringify({ id: 'chatcmpl-vsr-1', model: 'moonshotai/kimi-k3.1-pro', choices: [{ delta: { reasoning: 'thinking...' } }] })}`,
+        `data: ${JSON.stringify({ id: 'chatcmpl-vsr-1', model: 'moonshotai/kimi-k3.1-pro', choices: [{ delta: { content: 'ready' }, finish_reason: 'stop' }] })}`,
+        'data: [DONE]',
+      ].join('\n\n') + '\n\n';
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }) as typeof globalThis.fetch;
+
+    const ctx = {
+      connectionId: 'c-vsr',
+      providerId: 'vllm-sr',
+      credential: { apiKey: 'sk-vsr-testkey123' },
+      settings: {},
+      fetch: mockFetch,
+    };
+
+    const models = await mod.fetchModels!(ctx);
+    expect(models.map((m) => m.id)).toEqual(['vllm-sr/auto', 'mobi']);
+
+    const badHealth = await mod.healthCheck!({ ...ctx, credential: { apiKey: 'sk-vsr-bad' } });
+    expect(badHealth.ok).toBe(false);
+    expect(badHealth.message).toBe('HTTP 401');
+
+    const health = await mod.healthCheck!(ctx);
+    expect(health.ok).toBe(true);
+    expect(health.modelsCount).toBe(2);
+
+    const quota = await mod.fetchQuota!(ctx);
+    expect(quota).toEqual([
+      {
+        windowKey: 'vllm-sr-daily-tokens',
+        used: 12500,
+        limitVal: 10_000_000_000,
+        unit: 'tokens',
+        resetAt: Date.parse('2027-01-01T00:00:00Z'),
+        inferred: false,
+      },
+      {
+        windowKey: 'vllm-sr-daily-requests',
+        used: 42,
+        limitVal: 2_000_000,
+        unit: 'requests',
+        resetAt: Date.parse('2027-01-01T00:00:00Z'),
+        inferred: false,
+      },
+    ]);
+
+    const events = [];
+    for await (const ev of mod.chat(
+      {
+        model: 'vllm-sr/auto',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Reply ready' }] }],
+        stream: true,
+        metadata: { requestId: 'req-vsr-1', sessionId: 'sess-42' },
+      },
+      ctx
+    )) {
+      events.push(ev);
+    }
+    expect(events.some((e) => e.type === 'reasoning.delta' && e.text === 'thinking...')).toBe(true);
+    expect(events.some((e) => e.type === 'text.delta' && e.text === 'ready')).toBe(true);
+    const chatCall = calls.find((c) => c.url.endsWith('/chat/completions'));
+    expect(chatCall).toEqual({
+      url: 'https://app.vllm-sr.ai/v1/chat/completions',
+      auth: 'Bearer sk-vsr-testkey123',
+      sessionId: 'sess-42',
     });
   });
 
