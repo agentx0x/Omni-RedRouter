@@ -59,6 +59,30 @@ export class PluginRegistry {
     return id ? this.providers.get(id)?.module : undefined;
   }
 
+  getEntry(idOrAlias: string): PluginEntry | undefined {
+    const id = this.aliasMap.get(idOrAlias);
+    return id ? this.providers.get(id) : undefined;
+  }
+
+  unregister(idOrAlias: string): PluginEntry | null {
+    const id = this.aliasMap.get(idOrAlias) ?? idOrAlias;
+    const entry = this.providers.get(id);
+    if (!entry) return null;
+    this.providers.delete(id);
+    for (const [alias, targetId] of this.aliasMap.entries()) {
+      if (targetId === id) {
+        this.aliasMap.delete(alias);
+      }
+    }
+    this.eventBus?.emit({
+      type: 'plugin.reloaded',
+      ts: Date.now(),
+      providerId: id,
+      status: 'unloaded',
+    });
+    return entry;
+  }
+
   list(): PluginEntry[] {
     return Array.from(this.providers.values());
   }

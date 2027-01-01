@@ -347,6 +347,43 @@ export class OmniRuntime {
     this.repos.setSetting('global_freeze', frozen);
   }
 
+  getHiddenProviderIds(): Set<string> {
+    const saved = this.repos.getSetting<string[]>('hidden_providers');
+    if (!Array.isArray(saved)) return new Set();
+    return new Set(saved.filter((x): x is string => typeof x === 'string' && x.trim().length > 0));
+  }
+
+  isProviderHidden(providerId: string): boolean {
+    return this.getHiddenProviderIds().has(providerId);
+  }
+
+  hideProviders(ids: string[]): string[] {
+    const next = this.getHiddenProviderIds();
+    for (const raw of ids) {
+      const resolved = this.registry.resolveId(raw) ?? raw;
+      if (resolved.trim()) next.add(resolved);
+    }
+    const list = Array.from(next).sort();
+    this.repos.setSetting('hidden_providers', list);
+    return list;
+  }
+
+  restoreProviders(ids?: string[]): string[] {
+    if (!ids || ids.length === 0) {
+      this.repos.setSetting('hidden_providers', []);
+      return [];
+    }
+    const next = this.getHiddenProviderIds();
+    for (const raw of ids) {
+      next.delete(raw);
+      const resolved = this.registry.resolveId(raw);
+      if (resolved) next.delete(resolved);
+    }
+    const list = Array.from(next).sort();
+    this.repos.setSetting('hidden_providers', list);
+    return list;
+  }
+
   hydrateBudgetUsageFromDb(): void {
     const sinceMs = Date.now() - 32 * 86400_000;
     const rows = this.repos.listUsageForHydration(sinceMs);

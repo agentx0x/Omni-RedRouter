@@ -1167,8 +1167,10 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       arr.push(pm.modelId);
       discoveredByProvider.set(pm.providerId, arr);
     }
+    const hiddenProviders = runtime.getHiddenProviderIds();
     for (const entry of runtime.registry.list()) {
       const pid = entry.module.manifest.id;
+      if (hiddenProviders.has(pid)) continue;
       for (const m of entry.module.staticModels) {
         const fullId = `${pid}/${m.id}`;
         if (seenModels.has(fullId)) continue;
@@ -2723,7 +2725,9 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
           memoryRssMb: Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10,
         };
       } else if (name === 'omni_list_providers') {
-        payload = { total: runtime.registry.list().length, connections: runtime.repos.listConnections().length };
+        const hiddenIds = runtime.getHiddenProviderIds();
+        const visibleTotal = runtime.registry.list().filter((e) => !hiddenIds.has(e.module.manifest.id)).length;
+        payload = { total: visibleTotal, hidden: hiddenIds.size, connections: runtime.repos.listConnections().length };
       } else if (name === 'omni_dry_run') {
         const plan = runtime.planner.buildPlan({
           requestedModel: String(args.model ?? 'combo/coding-max'),
@@ -2800,7 +2804,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         version: runtime.version,
         uptimeSec: Math.floor((now - runtime.startedAt) / 1000),
         memoryRssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
-        providersCount: runtime.registry.list().length,
+        providersCount: runtime.registry.list().filter((e) => !runtime.isProviderHidden(e.module.manifest.id)).length,
         combosCount: runtime.repos.listCombos().length,
         endpointsCount: runtime.repos.listEndpoints().length,
         queuedTotal: runtime.pacer.getTotalQueued(),
@@ -2977,6 +2981,8 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
   };
 
   app.get('/api/admin/providers', (c) => {
+    const includeHidden = c.req.query('includeHidden') === '1' || c.req.query('includeHidden') === 'true';
+    const hiddenSet = runtime.getHiddenProviderIds();
     const conns = runtime.repos.listConnections();
     const discoveredRows = runtime.repos.listProviderModels();
     const healthRows = runtime.repos.listConnectionModelHealth();
@@ -2996,27 +3002,213 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
         issueModelsByProvider.set(h.providerId, set);
       }
     }
-    const list = runtime.registry.list().map((entry) => {
+    let hiddenCount = 0;
+    const list = runtime.registry
+      .list()
+      .filter((entry) => {
+        const isHidden = hiddenSet.has(entry.module.manifest.id);
+        if (isHidden) hiddenCount += 1;
+        return includeHidden || !isHidden;
+      })
+      .map((entry) => {
+        const pid = entry.module.manifest.id;
+        const discoveredMap = discoveredByProvider.get(pid);
+        const mergedIds = new Set<string>(entry.module.staticModels.map((m) => m.id));
+        for (const mid of discoveredMap?.keys() ?? []) mergedIds.add(mid);
+        const discoveredModels = discoveredMap ? Array.from(discoveredMap.values()) : [];
+        return {
+          manifest: entry.module.manifest,
+          source: entry.module.source ?? 'builtin',
+          hidden: hiddenSet.has(pid),
+          staticModels: entry.module.staticModels,
+          discoveredModels,
+          discoveredModelsCount: mergedIds.size,
+          modelIssuesCount: issueModelsByProvider.get(pid)?.size ?? 0,
+          loadedAt: entry.loadedAt,
+          accountsCount: conns.filter((x) => x.providerId === pid).length,
+          hasOAuth: Boolean(entry.module.oauth?.startPoll),
+          hasQuotaSync: Boolean(entry.module.fetchQuota),
+          canFetchModels: Boolean(entry.module.fetchModels),
+        };
+      });
+    return c.json({ providers: list, hiddenCount, errors: runtime.registry.getErrors() });
+  });
+
+  const BulkHideProvidersSchema = z.object({
+    ids: z.array(z.string().min(1)).min(1).max(200),
+  });
+
+  app.post('/api/admin/providers/bulk-hide', async (c) => {
+    const parsed = BulkHideProvidersSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid provider ids payload', issues: parsed.error.issues }, 400);
+    }
+
+    const removed: string[] = [];
+    const skippedWithAccounts: string[] = [];
+    const toHide: string[] = [];
+
+    for (const rawId of parsed.data.ids) {
+      const entry = runtime.registry.getEntry(rawId);
+      if (!entry) continue;
       const pid = entry.module.manifest.id;
-      const discoveredMap = discoveredByProvider.get(pid);
-      const mergedIds = new Set<string>(entry.module.staticModels.map((m) => m.id));
-      for (const mid of discoveredMap?.keys() ?? []) mergedIds.add(mid);
-      const discoveredModels = discoveredMap ? Array.from(discoveredMap.values()) : [];
-      return {
-        manifest: entry.module.manifest,
-        source: entry.module.source ?? 'builtin',
-        staticModels: entry.module.staticModels,
-        discoveredModels,
-        discoveredModelsCount: mergedIds.size,
-        modelIssuesCount: issueModelsByProvider.get(pid)?.size ?? 0,
-        loadedAt: entry.loadedAt,
-        accountsCount: conns.filter((x) => x.providerId === pid).length,
-        hasOAuth: Boolean(entry.module.oauth?.startPoll),
-        hasQuotaSync: Boolean(entry.module.fetchQuota),
-        canFetchModels: Boolean(entry.module.fetchModels),
-      };
+      const conns = runtime.repos.listConnections(pid);
+      if (conns.length > 0) {
+        skippedWithAccounts.push(pid);
+        continue;
+      }
+      const isCustomPlugin = entry.module.source !== 'builtin' && Boolean(entry.sourcePath);
+      if (isCustomPlugin && entry.sourcePath && ensurePathInsideDir(runtime.pluginsDir, entry.sourcePath)) {
+        if (fs.existsSync(entry.sourcePath)) {
+          fs.unlinkSync(entry.sourcePath);
+        }
+        runtime.registry.unregister(pid);
+      } else {
+        toHide.push(pid);
+      }
+      runtime.repos.deleteProviderData(pid, { deleteConnections: false });
+      removed.push(pid);
+    }
+
+    if (toHide.length > 0) {
+      runtime.hideProviders(toHide);
+    }
+
+    if (removed.length > 0) {
+      const actor = c.get('authActor');
+      runtime.repos.recordAuditLog({
+        actorType: actor?.type ?? 'system',
+        actorId: actor?.id,
+        actorLabel: actor?.label,
+        action: 'provider.bulk_remove',
+        target: `${removed.length} providers`,
+        ip: c.get('clientIp'),
+        detail: { removed, skippedWithAccounts },
+      });
+    }
+
+    return c.json({
+      ok: true,
+      removed,
+      skippedWithAccounts,
+      hiddenCount: runtime.getHiddenProviderIds().size,
     });
-    return c.json({ providers: list, errors: runtime.registry.getErrors() });
+  });
+
+  app.post('/api/admin/providers/restore-all', (c) => {
+    runtime.restoreProviders();
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'provider.restore_all',
+      target: 'all',
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok: true, hiddenCount: 0 });
+  });
+
+  app.post('/api/admin/providers/:id/restore', (c) => {
+    const rawId = c.req.param('id');
+    const entry = runtime.registry.getEntry(rawId);
+    const pid = entry?.module.manifest.id ?? rawId;
+    const remaining = runtime.restoreProviders([pid]);
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: 'provider.restore',
+      target: pid,
+      ip: c.get('clientIp'),
+    });
+    return c.json({ ok: true, id: pid, hiddenCount: remaining.length });
+  });
+
+  app.delete('/api/admin/providers/:id', (c) => {
+    const rawId = c.req.param('id');
+    const entry = runtime.registry.getEntry(rawId);
+    if (!entry) return c.json({ error: 'Provider not found' }, 404);
+    const pid = entry.module.manifest.id;
+    const cascade = c.req.query('cascade') === '1' || c.req.query('cascade') === 'true';
+
+    const conns = runtime.repos.listConnections(pid);
+    const affectedCombos = runtime.repos
+      .listCombos()
+      .filter((combo) =>
+        combo.steps.some((step) => {
+          const slash = step.target.indexOf('/');
+          const stepProvider = slash > 0 ? step.target.slice(0, slash) : step.target;
+          return stepProvider === pid || runtime.registry.resolveId(stepProvider) === pid;
+        })
+      )
+      .map((combo) => combo.name);
+    const affectedEndpoints = runtime.repos
+      .listEndpoints()
+      .filter(
+        (ep) =>
+          ep.defaultModel.startsWith(`${pid}/`) ||
+          ep.allowedModels.some((m) => m.startsWith(`${pid}/`))
+      )
+      .map((ep) => ep.slug);
+
+    if (conns.length > 0 && !cascade) {
+      return c.json(
+        {
+          error: `${entry.module.manifest.name} has ${conns.length} connected ${conns.length === 1 ? 'account' : 'accounts'}`,
+          code: 'PROVIDER_HAS_CONNECTIONS',
+          impact: {
+            accountsCount: conns.length,
+            affectedCombos,
+            affectedEndpoints,
+          },
+        },
+        409
+      );
+    }
+
+    const isCustomPlugin = entry.module.source !== 'builtin' && Boolean(entry.sourcePath);
+    if (isCustomPlugin) {
+      if (entry.sourcePath && ensurePathInsideDir(runtime.pluginsDir, entry.sourcePath)) {
+        if (fs.existsSync(entry.sourcePath)) {
+          fs.unlinkSync(entry.sourcePath);
+        }
+      }
+      runtime.registry.unregister(pid);
+      runtime.restoreProviders([pid]);
+    } else {
+      runtime.hideProviders([pid]);
+    }
+
+    const cleaned = runtime.repos.deleteProviderData(pid, { deleteConnections: cascade });
+    if (cleaned.deletedConnections > 0 || cleaned.deletedBudgets > 0) {
+      runtime.syncBudgetsFromDb();
+    }
+
+    const actor = c.get('authActor');
+    runtime.repos.recordAuditLog({
+      actorType: actor?.type ?? 'system',
+      actorId: actor?.id,
+      actorLabel: actor?.label,
+      action: isCustomPlugin ? 'provider.delete' : 'provider.hide',
+      target: pid,
+      ip: c.get('clientIp'),
+      detail: {
+        cascade,
+        deletedConnections: cleaned.deletedConnections,
+        deletedBudgets: cleaned.deletedBudgets,
+      },
+    });
+
+    return c.json({
+      ok: true,
+      id: pid,
+      action: isCustomPlugin ? 'deleted' : 'hidden',
+      deletedConnections: cleaned.deletedConnections,
+      deletedBudgets: cleaned.deletedBudgets,
+      hiddenCount: runtime.getHiddenProviderIds().size,
+    });
   });
 
   app.get('/api/admin/providers/:id/models', (c) => {
@@ -3318,6 +3510,7 @@ export function createGatewayApp(runtime: OmniRuntime, opts: GatewayAppOptions =
       }
       fs.writeFileSync(filePath, yaml, 'utf8');
       runtime.registry.register(mod, filePath);
+      runtime.restoreProviders([mod.manifest.id]);
       const actor = c.get('authActor');
       runtime.repos.recordAuditLog({
         actorType: actor?.type ?? 'system',

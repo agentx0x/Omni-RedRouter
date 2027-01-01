@@ -349,7 +349,12 @@ export function getRequiredRoleForAdminRoute(method: string, routePath: string):
     p.startsWith('/api/admin/update/settings') ||
     p.startsWith('/api/admin/security') ||
     p.startsWith('/api/admin/tunnel') ||
-    p.startsWith('/api/admin/alerts')
+    p.startsWith('/api/admin/alerts') ||
+    (m === 'DELETE' && p.startsWith('/api/admin/providers/')) ||
+    (m === 'POST' &&
+      (p === '/api/admin/providers/bulk-hide' ||
+        p === '/api/admin/providers/restore-all' ||
+        /^\/api\/admin\/providers\/[^/]+\/restore$/.test(p)))
   ) {
     // Allow viewers/operators to read non-secret status cards
     if (

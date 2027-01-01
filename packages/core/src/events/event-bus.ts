@@ -57,7 +57,7 @@ export type LiveEvent =
       type: 'plugin.reloaded';
       ts: number;
       providerId: string;
-      status: 'loaded' | 'error';
+      status: 'loaded' | 'unloaded' | 'error';
       message?: string;
     }
   | {

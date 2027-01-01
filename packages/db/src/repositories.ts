@@ -416,8 +416,45 @@ export class OmniRepositories {
 
   deleteConnection(id: string): boolean {
     this.db.sqlite.prepare('DELETE FROM connection_model_health WHERE connection_id = ?').run(id);
+    this.db.sqlite.prepare('DELETE FROM quota_snapshots WHERE connection_id = ?').run(id);
     const res = this.db.sqlite.prepare('DELETE FROM connections WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  deleteProviderData(
+    providerId: string,
+    opts: { deleteConnections?: boolean } = {}
+  ): { deletedConnections: number; deletedBudgets: number } {
+    this.db.sqlite.prepare('DELETE FROM provider_models WHERE provider_id = ?').run(providerId);
+    this.db.sqlite.prepare('DELETE FROM connection_model_health WHERE provider_id = ?').run(providerId);
+
+    let deletedConnections = 0;
+    let deletedBudgets = 0;
+
+    if (opts.deleteConnections) {
+      const conns = this.listConnections(providerId);
+      const connIds = new Set(conns.map((c) => c.id));
+      for (const c of conns) {
+        if (this.deleteConnection(c.id)) deletedConnections += 1;
+      }
+
+      const budgets = this.listBudgets();
+      for (const b of budgets) {
+        const matchesProvider =
+          (b.scopeKind === 'provider' && b.scopeId === providerId) ||
+          (b.scopeKind === 'provider_each' &&
+            (b.scopeId === providerId || b.scopeId.startsWith(`${providerId}::`))) ||
+          (b.scopeKind === 'model' && b.scopeId.startsWith(`${providerId}/`)) ||
+          (b.scopeKind === 'account' && connIds.has(b.scopeId)) ||
+          (b.scopeKind === 'account_model' &&
+            Array.from(connIds).some((cid) => b.scopeId.startsWith(`${cid}::`)));
+        if (matchesProvider && this.deleteBudget(b.id)) {
+          deletedBudgets += 1;
+        }
+      }
+    }
+
+    return { deletedConnections, deletedBudgets };
   }
 
   // --- Discovered Provider Models & Per-Account Model Health ---

@@ -732,7 +732,7 @@ export function getBuiltinProviders(): ProviderModule[] {
   const yamlCompiled = [...YAML_PRESETS, ...EXTENDED_YAML_PRESETS].map((y) => {
     const mod = compileYamlProvider(y);
     const fetcher = BUILTIN_QUOTA_FETCHERS[mod.manifest.id];
-    return fetcher ? { ...mod, fetchQuota: fetcher } : mod;
+    return fetcher ? { ...mod, source: 'builtin' as const, fetchQuota: fetcher } : { ...mod, source: 'builtin' as const };
   });
   return [...dedicated, ...yamlCompiled];
 }

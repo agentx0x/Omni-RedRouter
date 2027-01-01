@@ -221,6 +221,7 @@ export interface ProviderItem {
     }>;
   };
   source: string;
+  hidden?: boolean;
   staticModels: Array<{ id: string; name?: string; free?: boolean }>;
   discoveredModels?: Array<{ id: string; name?: string }>;
   discoveredModelsCount?: number;
@@ -480,18 +481,30 @@ export interface TunnelStatusData {
   savedCloudflareHostname: string | null;
 }
 
+export interface ProviderDeleteImpact {
+  accountsCount: number;
+  affectedCombos: string[];
+  affectedEndpoints: string[];
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
   totpRequired?: boolean;
   retryAfterSec?: number;
+  impact?: ProviderDeleteImpact;
 
-  constructor(message: string, status: number, extra?: { code?: string; totpRequired?: boolean; retryAfterSec?: number }) {
+  constructor(
+    message: string,
+    status: number,
+    extra?: { code?: string; totpRequired?: boolean; retryAfterSec?: number; impact?: ProviderDeleteImpact }
+  ) {
     super(message);
     this.status = status;
     this.code = extra?.code;
     this.totpRequired = extra?.totpRequired;
     this.retryAfterSec = extra?.retryAfterSec;
+    this.impact = extra?.impact;
   }
 }
 
@@ -510,6 +523,7 @@ export async function apiFetch<T = unknown>(url: string, init?: RequestInit): Pr
         code?: string;
         totpRequired?: boolean;
         retryAfterSec?: number;
+        impact?: ProviderDeleteImpact;
       };
       const msg =
         typeof parsed.error === 'string'
@@ -519,6 +533,7 @@ export async function apiFetch<T = unknown>(url: string, init?: RequestInit): Pr
         code: parsed.code,
         totpRequired: parsed.totpRequired,
         retryAfterSec: parsed.retryAfterSec,
+        impact: parsed.impact,
       });
     } catch (e) {
       if (e instanceof ApiError) throw e;

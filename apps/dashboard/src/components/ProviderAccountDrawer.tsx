@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ExternalLink, Plus, Search, X, Zap } from 'lucide-react';
+import { ExternalLink, Plus, Search, Trash2, X, Zap } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiFetch, type OverviewData, type ProviderItem } from '../lib/api';
+import { ApiError, apiFetch, type OverviewData, type ProviderDeleteImpact, type ProviderItem } from '../lib/api';
 import { ConnectedAccountCard } from './ConnectedAccountCard';
 import { ProviderEmblem } from './ProviderEmblem';
 import { classifyConnection, resolveProviderWebsite, resolveVibrantColor } from './ProviderCard';
@@ -40,6 +40,11 @@ export function ProviderAccountDrawer({
   const [saving, setSaving] = useState(false);
   const [drawerSearch, setDrawerSearch] = useState('');
   const [testAllTick, setTestAllTick] = useState(0);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removeImpact, setRemoveImpact] = useState<ProviderDeleteImpact | null>(null);
+  const [removingProvider, setRemovingProvider] = useState(false);
+
+  const isCustomProvider = provider.source !== 'builtin';
 
   useEffect(() => {
     const defaults: Record<string, string> = {};
@@ -52,6 +57,8 @@ export function ProviderAccountDrawer({
 
   useEffect(() => {
     setShowAddForm(initialShowAdd || connections.length === 0);
+    setConfirmRemove(false);
+    setRemoveImpact(null);
   }, [provider.manifest.id, initialShowAdd, connections.length]);
 
   useEffect(() => {
@@ -59,7 +66,35 @@ export function ProviderAccountDrawer({
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    const handleRemoveProvider = async (cascade = false) => {
+    if (removingProvider) return;
+    setRemovingProvider(true);
+    try {
+      const qs = cascade ? '?cascade=1' : '';
+      const res = await apiFetch<{ ok: boolean; action: 'deleted' | 'hidden'; deletedConnections: number }>(
+        `/api/admin/providers/${encodeURIComponent(provider.manifest.id)}${qs}`,
+        { method: 'DELETE' }
+      );
+      if (res.action === 'deleted') {
+        toast.success(`Deleted ${provider.manifest.name}`);
+      } else {
+        toast.success(`Removed ${provider.manifest.name} from catalog`);
+      }
+      onRefresh();
+      onClose();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.impact) {
+        setRemoveImpact(err.impact);
+        setConfirmRemove(true);
+      } else {
+        toast.error(err instanceof Error ? err.message : 'Failed to remove provider');
+      }
+    } finally {
+      setRemovingProvider(false);
+    }
+  };
+
+  return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
   const sortedConnections = useMemo(() => {
@@ -109,6 +144,34 @@ export function ProviderAccountDrawer({
       toast.error(err instanceof Error ? err.message : 'Failed to save account');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRemoveProvider = async (cascade = false) => {
+    if (removingProvider) return;
+    setRemovingProvider(true);
+    try {
+      const qs = cascade ? '?cascade=1' : '';
+      const res = await apiFetch<{ ok: boolean; action: 'deleted' | 'hidden'; deletedConnections: number }>(
+        `/api/admin/providers/${encodeURIComponent(provider.manifest.id)}${qs}`,
+        { method: 'DELETE' }
+      );
+      if (res.action === 'deleted') {
+        toast.success(`Deleted ${provider.manifest.name}`);
+      } else {
+        toast.success(`Removed ${provider.manifest.name} from catalog`);
+      }
+      onRefresh();
+      onClose();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.impact) {
+        setRemoveImpact(err.impact);
+        setConfirmRemove(true);
+      } else {
+        toast.error(err instanceof Error ? err.message : 'Failed to remove provider');
+      }
+    } finally {
+      setRemovingProvider(false);
     }
   };
 
@@ -419,6 +482,91 @@ export function ProviderAccountDrawer({
                   ))}
                 </div>
               )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer: Remove / Delete Provider */}
+        <div className="border-t border-zinc-800 px-5 py-3">
+          {!confirmRemove ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-zinc-500">
+                {isCustomProvider ? 'Custom YAML plugin' : 'Built-in provider'}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (connections.length > 0) {
+                    setRemoveImpact({
+                      accountsCount: connections.length,
+                      affectedCombos: [],
+                      affectedEndpoints: [],
+                    });
+                  }
+                  setConfirmRemove(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-zinc-400 transition-colors hover:bg-red-500/10 hover:text-red-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {isCustomProvider ? 'Delete provider' : 'Remove from catalog'}
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2.5 rounded-lg border border-red-500/35 bg-red-500/[0.06] p-3">
+              <div className="text-xs font-medium text-red-200">
+                {isCustomProvider
+                  ? `Delete ${provider.manifest.name}?`
+                  : `Remove ${provider.manifest.name} from your catalog?`}
+              </div>
+              <p className="text-xs text-zinc-400">
+                {removeImpact && removeImpact.accountsCount > 0 ? (
+                  <>
+                    This will remove{' '}
+                    <span className="font-medium text-zinc-200">
+                      {removeImpact.accountsCount}{' '}
+                      {removeImpact.accountsCount === 1 ? 'connected account' : 'connected accounts'}
+                    </span>
+                    {removeImpact.affectedCombos.length > 0
+                      ? ` and affects combos: ${removeImpact.affectedCombos.join(', ')}`
+                      : ''}
+                    {removeImpact.affectedEndpoints.length > 0
+                      ? ` (endpoints: ${removeImpact.affectedEndpoints.join(', ')})`
+                      : ''}
+                    .
+                  </>
+                ) : isCustomProvider ? (
+                  'Permanently deletes this plugin file and unregisters it.'
+                ) : (
+                  'Hides this provider from your workspace, catalog, and model pickers. You can restore it anytime from Removed providers.'
+                )}
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={removingProvider}
+                  onClick={() => {
+                    setConfirmRemove(false);
+                    setRemoveImpact(null);
+                  }}
+                  className="rounded-lg px-2.5 py-1 text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={removingProvider}
+                  onClick={() => void handleRemoveProvider(Boolean(removeImpact && removeImpact.accountsCount > 0))}
+                  className="omni-press rounded-lg bg-red-600 px-3 py-1 text-xs font-medium text-white hover:bg-red-500 disabled:opacity-60"
+                >
+                  {removingProvider
+                    ? 'Removing...'
+                    : removeImpact && removeImpact.accountsCount > 0
+                      ? `${isCustomProvider ? 'Delete' : 'Remove'} & disconnect ${removeImpact.accountsCount}`
+                      : isCustomProvider
+                        ? 'Confirm delete'
+                        : 'Confirm remove'}
+                </button>
+              </div>
             </div>
           )}
         </div>
